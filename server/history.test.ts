@@ -60,3 +60,24 @@ test("commits are the shepherd's when reported, or pushed by the viewer during a
   assert.deepEqual(commits, { mine: false, "during the turn": true, "reported later": true, theirs: false });
   assert.equal(rows[0]!.text, "reported later");
 });
+
+import { snapshotChanges, triagePrompt } from "./triage.ts";
+
+test("snapshotChanges names what moved, and falls back to 'updated' for comments and labels", () => {
+  const before = {
+    title: "t", url: "u", state: "OPEN" as const, isDraft: false, author: "me", headRef: "b", headRepo: "o/r",
+    updatedAt: "1", baseRef: "main", headSha: "aaaaaaaa1", checks: "PENDING" as const, failingChecks: [],
+    reviewDecision: null, changesRequestedReviewIds: [], mergeable: "MERGEABLE" as const, unresolvedThreadIds: [], otherCommentIds: [],
+  };
+  assert.deepEqual(snapshotChanges(before, { ...before, checks: "FAILURE", failingChecks: ["lint"] }), ["CI: PENDING → FAILURE (lint)."]);
+  assert.match(snapshotChanges(before, { ...before, updatedAt: "2" })[0]!, /updated/);
+  assert.deepEqual(snapshotChanges(null, before), ["First look at this PR."]);
+  const prompt = triagePrompt(
+    { owner: "o", repo: "r", number: 1, outcome: "waiting", outcomeNote: "maintainer review" } as never,
+    before,
+    ["CI: PENDING → SUCCESS."],
+    [{ at: "2", kind: "comment", actor: "reviewer", text: "Please rename foo" }],
+  );
+  assert.match(prompt, /reviewer comment: Please rename foo/);
+  assert.match(prompt, /Previous assessment: waiting — maintainer review/);
+});

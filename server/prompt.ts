@@ -60,10 +60,11 @@ function workspace(snapshot: PrSnapshot, pr: TrackedPr): string {
 function report(): string {
   return [
     "## Finishing",
-    `End every turn by calling \`${REPORT_TOOL}\` exactly once, listing in \`actions\` each thing you did (with the SHA of every commit you pushed), so the user can follow the PR's history:`,
+    `Call \`${REPORT_TOOL}\` as the very last thing in every turn, after any pushes, GitHub comments and your reply, listing in \`actions\` each thing you did (with the SHA of every commit you pushed), so the user can follow the PR's history. If you ask the user something, the outcome is \`needs-you\`:`,
     "- `fixed` — you pushed fixes for everything that needed action.",
     "- `nothing-to-do` — nothing needed action (for example a comment that needs no reply, or a flaky check you re-ran).",
-    "- `needs-you` — something needs the user. Put the question in your reply to this thread as well as in `note`, short and specific, with the options you see.",
+    "- `waiting` — what is left needs someone other than the user: a maintainer approving CI runs, an admin re-running a job, a reviewer, a tester. Say who must act in `note`.",
+    "- `needs-you` — something needs the user themselves (a decision, a question, access only they have). Put the question in your reply to this thread as well as in `note`, short and specific, with the options you see.",
   ].join("\n");
 }
 

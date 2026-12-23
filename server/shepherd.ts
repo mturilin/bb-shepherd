@@ -27,17 +27,19 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   describeWake,
-  fingerprint,
+  needsAssessment,
+  questionIn,
+  signature,
   findPrLinks,
   normalize,
   parseRepoMap,
   prId,
   prUrl,
   resolveProject,
-  shouldWake,
   statusOf,
   type Blocked,
   type Outcome,
+  type PendingReport,
   type ProjectChoice,
   type PrRef,
   type PrSnapshot,
@@ -47,8 +49,11 @@ import {
 import type { GitHub } from "./github.ts";
 import { mergeHistory, parseTimeline, shasIn, type HistoryRow, type HistoryStore } from "./history.ts";
 import { chatPrompt, firstPrompt, type PromptSettings } from "./prompt.ts";
+import { snapshotChanges, triage, triagePrompt, type TriageResult } from "./triage.ts";
 
 export const CHANGED = "prs-changed";
+/** bb thread statuses that mean a turn is running. */
+const BUSY: ReadonlySet<string> = new Set(["active", "starting", "pending", "stopping"]);
 const KEY = "prs";
 
 export interface EngineSettings extends PromptSettings {
@@ -57,6 +62,10 @@ export interface EngineSettings extends PromptSettings {
   harvestLinks: boolean;
   archiveOnMerge: boolean;
   repoProjects: string;
+  /** Which shepherd threads appear in bb's main thread list. */
+  sidebarThreads: "never" | "needs-you" | "always";
+  triageCommand: string;
+  triageModel: string;
 }
 
 export interface PrView extends TrackedPr {
@@ -94,10 +103,56 @@ export function createShepherd(
       const result = await change(prs);
       await bb.storage.kv.set(KEY, prs);
       bb.realtime.publish(CHANGED, { count: prs.length });
+      scheduleVisibilitySync();
       return result;
     });
     chain = next.catch(() => undefined);
     return next;
+  }
+
+  /**
+   * Shows a shepherd thread in bb's main thread list only when the setting
+   * says so: by default while it needs the user or the user is talking in
+   * it. Hidden threads stay reachable from the Shepherd page and links.
+   */
+  function wantsVisible(pr: TrackedPr, mode: EngineSettings["sidebarThreads"]): boolean {
+    if (mode === "always") return true;
+    if (mode === "never") return false;
+    return statusOf(pr) === "needs-you" || pr.workingBy === "user";
+  }
+
+  let syncTimer: ReturnType<typeof setTimeout> | null = null;
+  let syncing = false;
+  function scheduleVisibilitySync(): void {
+    if (syncTimer !== null) return;
+    syncTimer = setTimeout(() => {
+      syncTimer = null;
+      void syncVisibility().catch((cause) => bb.log.warn(`visibility sync failed: ${message(cause)}`));
+    }, 500);
+  }
+  bb.onDispose(() => {
+    if (syncTimer !== null) clearTimeout(syncTimer);
+  });
+
+  async function syncVisibility(): Promise<void> {
+    if (syncing) return scheduleVisibilitySync();
+    syncing = true;
+    try {
+      const mode = (await settings()).sidebarThreads;
+      for (const pr of await read()) {
+        if (pr.shepherdThreadId === null) continue;
+        const thread = await bb.sdk.threads.get({ threadId: pr.shepherdThreadId }).catch(() => null);
+        if (thread === null || thread.archivedAt !== null) continue;
+        const visibility = wantsVisible(pr, mode) ? "visible" : "hidden";
+        if (thread.visibility !== visibility) {
+          await bb.sdk.threads.update({ threadId: thread.id, visibility }).catch((cause) =>
+            bb.log.warn(`could not set ${thread.id} ${visibility}: ${message(cause)}`),
+          );
+        }
+      }
+    } finally {
+      syncing = false;
+    }
   }
 
   const update = (id: string, change: (pr: TrackedPr) => void) =>
@@ -135,6 +190,13 @@ export function createShepherd(
       outcomeAt: null,
       workingSince: null,
       workingBy: null,
+      waitingChecks: [],
+      pendingReport: null,
+      assessedSignature: null,
+      baseline: null,
+      assessedAt: null,
+      rebaseline: null,
+      triageError: null,
     };
   }
 
@@ -155,15 +217,31 @@ export function createShepherd(
     }. Pick one for this PR, map the repo in settings, or add the repo as a project.`,
   });
 
+  /** Shepherd threads bb says are running a turn right now. */
+  async function busyThreads(prs: TrackedPr[]): Promise<Set<string>> {
+    const busy = new Set<string>();
+    await Promise.all(
+      prs.map(async (pr) => {
+        if (pr.shepherdThreadId === null) return;
+        const thread = await bb.sdk.threads.get({ threadId: pr.shepherdThreadId }).catch(() => null);
+        if (thread !== null && thread.archivedAt === null && BUSY.has(thread.status)) busy.add(pr.id);
+      }),
+    );
+    return busy;
+  }
+
   async function views(): Promise<PrView[]> {
     const prs = await read();
     const names = new Map<string, string>();
     for (const project of await projectChoices().catch(() => [])) names.set(project.id, project.name);
+    const busy = await busyThreads(prs);
     return prs.map((pr) => {
       const projectId = pr.resolvedProjectId ?? pr.projectId;
       return {
         ...pr,
-        status: statusOf(pr),
+        // What bb says the thread is doing wins over the Shepherd's own
+        // bookkeeping: a running shepherd is at work, whatever it reported.
+        status: busy.has(pr.id) ? "working" : statusOf(pr),
         githubStatus: statusOf({ ...pr, paused: false }),
         projectName: projectId === null ? null : names.get(projectId) ?? null,
       };
@@ -248,9 +326,10 @@ export function createShepherd(
     return { online: host?.status === "connected", name: host?.name ?? hostId };
   }
 
-  const offline = (name: string): Blocked => ({
+  const offline = (name: string, hostId: string): Blocked => ({
     kind: "machine",
-    message: `${name} is offline. The shepherd starts at the first check after it is back.`,
+    message: `${name} is offline. The shepherd starts within a minute of it coming back.`,
+    hostId,
   });
 
   /**
@@ -265,7 +344,7 @@ export function createShepherd(
           const environment = await bb.sdk.environments.get({ environmentId: thread.environmentId }).catch(() => null);
           if (environment !== null) {
             const host = await hostOnline(environment.hostId);
-            if (!host.online) throw new BlockedError(offline(host.name));
+            if (!host.online) throw new BlockedError(offline(host.name, environment.hostId));
           }
         }
         await bb.sdk.threads.send({
@@ -285,7 +364,7 @@ export function createShepherd(
       throw new BlockedError({ kind: "project", message: `Project ${project.name} has no folder on any machine.` });
     }
     const host = await hostOnline(hostId);
-    if (!host.online) throw new BlockedError(offline(host.name));
+    if (!host.online) throw new BlockedError(offline(host.name, hostId));
     const thread = await bb.sdk.threads.spawn({
       projectId: project.id,
       environment: {
@@ -295,6 +374,9 @@ export function createShepherd(
       },
       title: `🐕 ${pr.repo}#${pr.number}: ${pr.title}`.slice(0, 120),
       prompt,
+      // A new shepherd thread is working, not asking: listed only if the
+      // user wants every shepherd thread in the main list.
+      visibility: s.sidebarThreads === "always" ? "visible" : "hidden",
       ...(s.providerId.trim() === "" ? {} : { providerId: s.providerId.trim() }),
       ...(s.model.trim() === "" ? {} : { model: s.model.trim() }),
       pluginMetadata: { shepherdPr: pr.id },
@@ -311,7 +393,17 @@ export function createShepherd(
     snapshot: PrSnapshot;
     reasons: string[];
     /** What the claim replaced, restored when the wake cannot start. */
-    undo: Pick<TrackedPr, "handledFingerprint" | "seenCommentIds" | "outcome" | "outcomeNote">;
+    undo: Pick<TrackedPr, "assessedSignature" | "outcome" | "outcomeNote">;
+  }
+
+  /** Marks a PR as being worked on by its shepherd; returns what to undo. */
+  function claim(pr: TrackedPr): Wake["undo"] {
+    const undo = { assessedSignature: pr.assessedSignature, outcome: pr.outcome, outcomeNote: pr.outcomeNote };
+    pr.workingSince = new Date().toISOString();
+    pr.workingBy = "shepherd";
+    pr.outcome = null;
+    pr.outcomeNote = null;
+    return undo;
   }
 
   /** Starts or messages the shepherd for a claimed wake; undoes the claim on failure. */
@@ -321,7 +413,7 @@ export function createShepherd(
       await update(pr.id, (stored) => {
         stored.blocked = null;
       });
-      void history.log(pr.id, { kind: "woke", text: `Shepherd woken: ${reasons.join(" ")}`, threadId });
+      void history.log(pr.id, { kind: "woke", text: `Shepherd woken: ${reasons[0] ?? "re-assess the PR"}`, threadId });
       return true;
     } catch (cause) {
       const blocked = cause instanceof BlockedError ? cause.blocked : { kind: "start" as const, message: message(cause) };
@@ -336,7 +428,95 @@ export function createShepherd(
     }
   }
 
-  /** Polls GitHub for the given PRs (all open ones by default) and wakes shepherds. */
+  /** PRs being triaged right now, so overlapping checks do not triage twice. */
+  const triaging = new Set<string>();
+
+  /**
+   * Asks the triage model about one changed PR. Quiet answers become the
+   * PR's state; an escalation wakes the shepherd with what changed.
+   */
+  async function assess(id: string): Promise<"quiet" | "woken" | "skipped"> {
+    if (triaging.has(id)) return "skipped";
+    triaging.add(id);
+    try {
+      const pr = (await read()).find((candidate) => candidate.id === id);
+      if (pr === undefined || pr.snapshot === null || !needsAssessment(pr, pr.snapshot)) return "skipped";
+      const snapshot = pr.snapshot;
+      const changes = snapshotChanges(pr.baseline, snapshot);
+      const since = pr.assessedAt;
+      const cached = await history.read(id);
+      const items = cached.github.items.filter((item) => (since === null ? true : item.at > since)).slice(-25);
+      const s = await settings();
+      let result: TriageResult;
+      try {
+        result = await triage(s.triageCommand, s.triageModel, triagePrompt(pr, snapshot, changes, items));
+      } catch (cause) {
+        bb.log.warn(`triage of ${id} failed: ${message(cause)}`);
+        await update(id, (stored) => {
+          stored.triageError = message(cause).slice(0, 300);
+        });
+        return "skipped";
+      }
+      if (result.decision !== "escalate") {
+        const outcome: Outcome = result.decision === "waiting" ? "waiting" : "nothing-to-do";
+        let changed = false;
+        await update(id, (stored) => {
+          // Only if nothing moved while the model was thinking.
+          if (stored.snapshot === null || signature(stored.snapshot) !== signature(snapshot)) return;
+          changed = stored.outcome !== outcome || stored.outcomeNote !== result.note;
+          stored.outcome = outcome;
+          stored.outcomeNote = result.note || null;
+          stored.outcomeAt = new Date().toISOString();
+          stored.assessedSignature = signature(snapshot);
+          stored.baseline = snapshot;
+          stored.assessedAt = new Date().toISOString();
+          stored.triageError = null;
+        });
+        if (changed) {
+          void history.log(id, { kind: "report", text: `Triage: ${LABEL[outcome]}${result.note ? `: ${result.note}` : "."}` });
+        }
+        return "quiet";
+      }
+      const claimed = await mutate((prs) => {
+        const stored = prs.find((candidate) => candidate.id === id);
+        if (stored === undefined || stored.workingSince !== null || stored.paused) return null;
+        stored.triageError = null;
+        return { pr: { ...stored }, undo: claim(stored) };
+      });
+      if (claimed === null) return "skipped";
+      const reasons = [
+        result.summary || result.note || "Something changed on this PR.",
+        ...changes,
+        ...items.map((item) => `${item.actor || "someone"} ${item.kind}: ${item.text}`).slice(-10),
+        ...describeWake(snapshot),
+      ];
+      void history.log(id, { kind: "report", text: `Triage: escalated${result.note ? `: ${result.note}` : "."}` });
+      return (await wake({ pr: claimed.pr, snapshot, reasons, undo: claimed.undo })) ? "woken" : "skipped";
+    } finally {
+      triaging.delete(id);
+    }
+  }
+
+  /**
+   * After a shepherd turn, the PR's state is the new baseline, unless
+   * someone else acted during the turn; then it is triaged instead.
+   */
+  async function takeBaseline(id: string, viewer: string | null): Promise<void> {
+    const pr = (await read()).find((candidate) => candidate.id === id);
+    if (pr === undefined || pr.snapshot === null || pr.rebaseline === null) return;
+    const turnStart = pr.rebaseline;
+    const cached = await history.read(id);
+    const others = cached.github.items.some((item) => item.at > turnStart && item.actor !== viewer);
+    const snapshot = pr.snapshot;
+    await update(id, (stored) => {
+      stored.rebaseline = null;
+      if (others || stored.snapshot === null || signature(stored.snapshot) !== signature(snapshot)) return;
+      stored.assessedSignature = signature(snapshot);
+      stored.baseline = snapshot;
+    });
+  }
+
+  /** Polls GitHub for the given PRs (all open ones by default), triages changes, wakes shepherds. */
   async function refresh(ids?: string[]): Promise<{ checked: number; woken: number }> {
     const all = await read();
     const targets = all.filter((pr) =>
@@ -346,7 +526,6 @@ export function createShepherd(
     const s = await settings();
     const projects = await projectChoices().catch(() => null);
     const repoMap = parseRepoMap(s.repoProjects);
-    const toWake: Wake[] = [];
     const toArchive: string[] = [];
     const logs: Array<[string, Parameters<HistoryStore["log"]>[1]]> = [];
     await mutate(async (prs) => {
@@ -359,9 +538,6 @@ export function createShepherd(
           continue;
         }
         pr.error = null;
-        // Comments already there when the Shepherd first sees a PR are history,
-        // not news: only later ones wake the shepherd.
-        if (pr.snapshot === null) pr.seenCommentIds = [...result.otherCommentIds];
         if (pr.snapshot?.state === "OPEN" && result.state !== "OPEN") {
           logs.push([pr.id, { kind: "done", text: result.state === "MERGED" ? "PR merged." : "PR closed." }]);
         }
@@ -370,78 +546,122 @@ export function createShepherd(
         if (projects !== null) {
           const project = resolveProject(pr, projects, repoMap);
           pr.resolvedProjectId = project?.id ?? null;
-          if (project === null) {
-            pr.blocked = noProject(pr);
-            if (!pr.paused && fingerprint(pr, result) !== null) {
-              logs.push([pr.id, { kind: "blocked", text: `Could not start: ${pr.blocked.message}` }]);
-            }
-          }
+          if (project === null && pr.shepherdThreadId === null) pr.blocked = noProject(pr);
           else if (pr.blocked?.kind === "project") pr.blocked = null;
         }
-        // A shepherd that stopped without reporting (crash, missed event).
+        // A shepherd that stopped without its idle event reaching us.
         if (pr.workingSince !== null && pr.shepherdThreadId !== null) {
           const thread = await bb.sdk.threads.get({ threadId: pr.shepherdThreadId }).catch(() => null);
-          if (thread === null || thread.status === "idle" || thread.status === "error") {
-            pr.workingSince = null;
-            pr.workingBy = null;
+          if (thread === null || !BUSY.has(thread.status)) {
+            for (const event of settle(pr, pr.shepherdThreadId, null, thread?.status === "error")) logs.push([pr.id, event]);
           }
         }
         if (result.state !== "OPEN") {
           pr.workingSince = null;
           pr.workingBy = null;
           if (s.archiveOnMerge && pr.shepherdThreadId !== null) toArchive.push(pr.shepherdThreadId);
-          continue;
         }
-        const print = shouldWake(pr, result);
-        if (print === null) continue;
-        // Without a project the start would fail; the reason is already shown.
-        if (pr.blocked?.kind === "project" && pr.shepherdThreadId === null) continue;
-        const undo = {
-          handledFingerprint: pr.handledFingerprint,
-          seenCommentIds: pr.seenCommentIds,
-          outcome: pr.outcome,
-          outcomeNote: pr.outcomeNote,
-        };
-        const reasons = describeWake(pr, result);
-        pr.handledFingerprint = print;
-        pr.seenCommentIds = [...result.otherCommentIds];
-        pr.workingSince = new Date().toISOString();
-        pr.workingBy = "shepherd";
-        pr.outcome = null;
-        pr.outcomeNote = null;
-        toWake.push({ pr: { ...pr }, snapshot: result, reasons, undo });
       }
     });
     for (const threadId of toArchive) {
       await bb.sdk.threads.archive({ threadId }).catch(() => undefined);
     }
     for (const [id, event] of logs) void history.log(id, event);
+    const ids2 = targets.map((pr) => pr.id);
+    await refreshTimelines(ids2).catch((cause) => bb.log.warn(`timeline refresh failed: ${message(cause)}`));
+    const viewer = await github.viewer().catch(() => null);
+    for (const id of ids2) await takeBaseline(id, viewer);
     let woken = 0;
-    for (const claimed of toWake) if (await wake(claimed)) woken += 1;
-    await refreshTimelines(targets.map((pr) => pr.id)).catch((cause) => bb.log.warn(`timeline refresh failed: ${message(cause)}`));
+    for (const pr of await read()) {
+      if (!ids2.includes(pr.id) || pr.snapshot === null || !needsAssessment(pr, pr.snapshot)) continue;
+      // Without a project an escalation could not start; the reason is shown.
+      if (pr.blocked?.kind === "project") continue;
+      if ((await assess(pr.id)) === "woken") woken += 1;
+    }
     return { checked: results.size, woken };
   }
 
-  /** Records what a shepherd thread reported about its PR. */
-  async function report(threadId: string, outcome: Outcome, note: string, actions: string[] = []): Promise<TrackedPr | null> {
+  const LABEL: Record<Outcome, string> = {
+    fixed: "Fixed",
+    "needs-you": "Needs you",
+    "nothing-to-do": "Nothing to do",
+    waiting: "Waiting on others",
+  };
+
+  /**
+   * Applies a turn's report (or its absence) to the PR when the turn ends.
+   * A final reply that ends with a question makes it "needs you" whatever
+   * was reported. Returns history entries to log once the write is done.
+   */
+  function settle(
+    pr: TrackedPr,
+    threadId: string,
+    finalText: string | null,
+    failed: boolean,
+  ): Array<Parameters<HistoryStore["log"]>[1]> {
+    const logs: Array<Parameters<HistoryStore["log"]>[1]> = [];
+    const by = pr.workingBy;
+    const turnStart = pr.workingSince;
+    const reported = pr.pendingReport;
+    pr.pendingReport = null;
+    pr.workingSince = null;
+    pr.workingBy = null;
+    const question = questionIn(finalText);
+    let outcome: Outcome | null = reported?.outcome ?? null;
+    let note = reported?.note.trim() ?? "";
+    if (failed) {
+      outcome = "needs-you";
+      note = "The shepherd's turn failed.";
+    } else if (question !== null && outcome !== "needs-you") {
+      note = note ? `${question} (${note})` : question;
+      outcome = "needs-you";
+    } else if (outcome === null) {
+      // A conversation the user started needs no report; a wake does.
+      if (by !== "shepherd") return logs;
+      outcome = "needs-you";
+      note = "The shepherd stopped without reporting.";
+    }
+    for (const action of reported?.actions ?? []) {
+      logs.push({ kind: "action", text: action, threadId, shas: shasIn(action) });
+    }
+    pr.outcome = outcome;
+    pr.outcomeNote = note === "" ? null : note.slice(0, 2000);
+    pr.outcomeAt = new Date().toISOString();
+    // The shepherd assessed the PR; its own pushes and comments are not news.
+    pr.rebaseline = turnStart ?? new Date().toISOString();
+    pr.assessedAt = pr.outcomeAt;
+    const checks = "";
+    logs.push({
+      kind: reported === null && !failed && question === null ? "no-report" : "report",
+      text: `${LABEL[outcome]}${checks}${note ? `: ${note}` : "."}`,
+      threadId,
+      shas: shasIn(note),
+    });
+    return logs;
+  }
+
+  /**
+   * Records what a shepherd thread reported. It takes effect when the turn
+   * ends (the last report of a turn wins), or at once if the thread is
+   * already idle.
+   */
+  async function report(
+    threadId: string,
+    outcome: Outcome,
+    note: string,
+    actions: string[] = [],
+    waitingFor: string[] = [],
+  ): Promise<TrackedPr | null> {
+    const pending: PendingReport = { outcome, note, actions, waitingFor, at: new Date().toISOString() };
     const pr = await mutate((prs) => {
       const pr = prs.find((candidate) => candidate.shepherdThreadId === threadId);
       if (pr === undefined) return null;
-      pr.outcome = outcome;
-      pr.outcomeNote = note.trim() === "" ? null : note.trim().slice(0, 2000);
-      pr.outcomeAt = new Date().toISOString();
-      pr.outcomeFingerprint = pr.handledFingerprint;
-      pr.workingSince = null;
-      pr.workingBy = null;
+      pr.pendingReport = pending;
       return pr;
     });
-    if (pr !== null) {
-      for (const action of actions) {
-        void history.log(pr.id, { kind: "action", text: action, threadId, shas: shasIn(action) });
-      }
-      const label = { fixed: "Fixed", "needs-you": "Needs you", "nothing-to-do": "Nothing to do" }[outcome];
-      void history.log(pr.id, { kind: "report", text: `${label}${note.trim() ? `: ${note.trim()}` : "."}`, threadId, shas: shasIn(note) });
-    }
+    if (pr === null) return null;
+    const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
+    if (thread !== null && !BUSY.has(thread.status)) await turnEnded(threadId, false, null);
     return pr;
   }
 
@@ -461,25 +681,18 @@ export function createShepherd(
     });
   }
 
-  /**
-   * A shepherd turn ended. A turn the Shepherd started that did not report
-   * needs the user; a turn the user started that did not report was just a
-   * conversation.
-   */
-  async function turnEnded(threadId: string, failed: boolean): Promise<void> {
-    await mutate((prs) => {
+  /** A shepherd turn ended: its report (or the lack of one) takes effect. */
+  async function turnEnded(threadId: string, failed: boolean, finalText: string | null = null): Promise<void> {
+    const result = await mutate((prs) => {
       const pr = prs.find((candidate) => candidate.shepherdThreadId === threadId);
-      if (pr === undefined || pr.workingSince === null) return;
-      const by = pr.workingBy;
-      pr.workingSince = null;
-      pr.workingBy = null;
-      if (by === "user" && !failed) return;
-      pr.outcome = "needs-you";
-      pr.outcomeFingerprint = pr.handledFingerprint;
-      pr.outcomeNote = failed ? "The shepherd's turn failed." : "The shepherd stopped without reporting.";
-      pr.outcomeAt = new Date().toISOString();
-      void history.log(pr.id, { kind: "no-report", text: pr.outcomeNote, threadId });
+      if (pr === undefined || (pr.workingSince === null && pr.pendingReport === null)) return null;
+      return { id: pr.id, logs: settle(pr, threadId, finalText, failed) };
     });
+    if (result !== null) {
+      for (const event of result.logs) void history.log(result.id, event);
+      // Take the fresh baseline now rather than at the next check.
+      void refresh([result.id]).catch((cause) => bb.log.warn(`check after a shepherd turn failed: ${message(cause)}`));
+    }
   }
 
   async function isShepherdThread(threadId: string): Promise<boolean> {
@@ -511,7 +724,7 @@ export function createShepherd(
   async function seed(pr: TrackedPr): Promise<void> {
     await history.log(pr.id, { at: pr.addedAt, kind: "listed", text: "Listed." });
     if (pr.outcome !== null && pr.outcomeAt !== null) {
-      const label = { fixed: "Fixed", "needs-you": "Needs you", "nothing-to-do": "Nothing to do" }[pr.outcome];
+      const label = { fixed: "Fixed", "needs-you": "Needs you", "nothing-to-do": "Nothing to do", waiting: "Waiting on others" }[pr.outcome];
       await history.log(pr.id, {
         at: pr.outcomeAt,
         kind: "report",
@@ -527,6 +740,47 @@ export function createShepherd(
     await refreshTimelines([id]).catch((cause) => bb.log.warn(`timeline refresh failed: ${message(cause)}`));
     const viewer = await github.viewer().catch(() => null);
     return mergeHistory(await history.read(id), viewer);
+  }
+
+  /**
+   * PRs waiting only for an offline machine: checks those machines (no
+   * GitHub call) and re-runs the PRs whose machine is back.
+   */
+  async function retryOffline(): Promise<number> {
+    const waiting = (await read()).filter((pr) => !pr.paused && pr.blocked?.kind === "machine" && pr.blocked.hostId);
+    const back: string[] = [];
+    const seen = new Map<string, boolean>();
+    for (const pr of waiting) {
+      const hostId = pr.blocked!.hostId!;
+      if (!seen.has(hostId)) seen.set(hostId, (await hostOnline(hostId)).online);
+      if (seen.get(hostId)) back.push(pr.id);
+    }
+    if (back.length > 0) await refresh(back);
+    return back.length;
+  }
+
+  /**
+   * Asks the PR's shepherd to look again now, even if nothing changed: the
+   * user's way to get a fresh outcome instead of editing state by hand.
+   */
+  async function recheck(id: string): Promise<void> {
+    await refresh([id]);
+    const claimed = await mutate((prs) => {
+      const pr = prs.find((candidate) => candidate.id === id);
+      if (pr === undefined) throw new Error(`Shepherd does not track ${id}.`);
+      if (pr.snapshot === null) throw new Error(`${id} has not been read from GitHub yet.`);
+      if (pr.snapshot.state !== "OPEN") throw new Error(`${id} is ${pr.snapshot.state.toLowerCase()}.`);
+      if (pr.workingSince !== null) return null;
+      const reasons = [
+        "The user asked you to re-check this PR now. Look at its current state and report a fresh outcome.",
+        ...describeWake(pr.snapshot),
+      ];
+      const undo = claim(pr);
+      return { pr: { ...pr }, snapshot: pr.snapshot, reasons, undo };
+    });
+    if (claimed === null) throw new Error("The shepherd is already working on this PR.");
+    void history.log(id, { kind: "replied", text: "You asked the shepherd to re-check." });
+    await wake(claimed);
   }
 
   /** Adds PRs the user authored that a thread linked in its last reply. */
@@ -582,6 +836,9 @@ export function createShepherd(
     report,
     turnStarted,
     historyRows,
+    retryOffline,
+    recheck,
+    syncVisibility,
     turnEnded,
     harvest,
     untracked,

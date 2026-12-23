@@ -1,22 +1,18 @@
 // server/core.ts — pure Shepherd logic: PR references, snapshots, statuses.
 //
-// What: parses GitHub PR links, turns a GitHub PR snapshot into an
-// actionable fingerprint, and derives the status the panel shows.
+// What: parses GitHub PR links, decides when a PR must be looked at again,
+// and derives the status the panel shows.
 // Why: the poller, the agent tools, link harvesting and the UI all need the
 // same answers, and this is the part worth unit-testing without bb.
 // Design notes:
 // - A PR is identified by "owner/repo#number", lower-cased owner/repo.
-// - The fingerprint covers only what the shepherd can act on (failing
-//   checks at a head commit, conflicts, unresolved review threads, requested
-//   changes, comments from other people). The shepherd's own replies are
-//   posted from the user's account, so comments by the viewer are left out;
-//   otherwise every reply would wake the shepherd again.
-// - A PR wakes the shepherd only when its fingerprint differs from the one
-//   it last handled, so an unchanged PR costs no model tokens. A change
-//   counts as handled only once a shepherd thread exists for the PR, so a
-//   wake that could not start (no project, machine offline) is retried.
-// - "Needs you" stays until the user answers in the shepherd thread or a
-//   new change wakes the shepherd, whatever CI does meanwhile.
+// - Any change on a PR gets assessed: its signature (GitHub's updatedAt,
+//   head commit, CI, review, mergeability, state) is compared with the one
+//   at the last assessment. There is no filter for "changes that matter";
+//   the triage model decides that (server/triage.ts).
+// - The latest assessment is the state. Nothing sticks across a change.
+// - The shepherd's own work during its turn is not news: when its turn
+//   ends, the PR's state at that point becomes the new baseline.
 // Gotchas: GitHub reports `mergeable` as UNKNOWN while it computes it; that
 // is treated as "no conflict" until it settles.
 
@@ -55,7 +51,7 @@ export interface PrSnapshot {
   otherCommentIds: string[];
 }
 
-export type Outcome = "fixed" | "needs-you" | "nothing-to-do";
+export type Outcome = "fixed" | "needs-you" | "nothing-to-do" | "waiting";
 
 export interface TrackedPr extends PrRef {
   id: string;
@@ -88,16 +84,74 @@ export interface TrackedPr extends PrRef {
   workingSince: string | null;
   /** Who started the current turn: a wake, or the user replying in the thread. */
   workingBy: "shepherd" | "user" | null;
+  /**
+   * Failing checks the shepherd said only someone else can clear (a
+   * maintainer approving CI, an admin re-running a job). They do not wake
+   * the shepherd again on this PR until they stop failing once.
+   */
+  waitingChecks: string[];
+  /**
+   * What the shepherd reported during the current turn. It takes effect when
+   * the turn ends: agents often report and then keep working.
+   */
+  pendingReport: PendingReport | null;
+  /** signature() of the PR when it was last assessed (by triage or the shepherd). */
+  assessedSignature: string | null;
+  /** The snapshot at that assessment, to tell what changed since. */
+  baseline: PrSnapshot | null;
+  assessedAt: string | null;
+  /**
+   * When a shepherd turn that just ended started: its fresh state becomes the
+   * baseline unless someone else acted on GitHub since then.
+   */
+  rebaseline: string | null;
+  /** Why the last triage failed; it is retried at the next check. */
+  triageError: string | null;
+}
+
+export interface PendingReport {
+  outcome: Outcome;
+  note: string;
+  actions: string[];
+  waitingFor: string[];
+  at: string;
+}
+
+/**
+ * The question a reply ends with, if any: its last non-empty line, when it
+ * ends with "?". A shepherd that reports "nothing to do" but closes by
+ * asking the user something still needs the user.
+ */
+export function questionIn(text: string | null): string | null {
+  if (text === null) return null;
+  const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
+  const last = lines.at(-1) ?? "";
+  const plain = last.replace(/^[>#*_`\s-]+|[*_`\s]+$/g, "");
+  return plain.endsWith("?") ? plain.slice(0, 400) : null;
 }
 
 export interface Blocked {
   kind: "project" | "machine" | "start";
   message: string;
+  /** The offline machine, re-checked every minute without calling GitHub. */
+  hostId?: string;
 }
 
 /** Fills fields added after a PR was first stored. */
 export function normalize(pr: TrackedPr): TrackedPr {
-  return { ...pr, resolvedProjectId: pr.resolvedProjectId ?? null, blocked: pr.blocked ?? null, workingBy: pr.workingBy ?? null };
+  return {
+    ...pr,
+    resolvedProjectId: pr.resolvedProjectId ?? null,
+    blocked: pr.blocked ?? null,
+    workingBy: pr.workingBy ?? null,
+    waitingChecks: pr.waitingChecks ?? [],
+    pendingReport: pr.pendingReport ?? null,
+    assessedSignature: pr.assessedSignature ?? null,
+    baseline: pr.baseline ?? null,
+    assessedAt: pr.assessedAt ?? null,
+    rebaseline: typeof pr.rebaseline === "string" ? pr.rebaseline : null,
+    triageError: pr.triageError ?? null,
+  };
 }
 
 /**
@@ -156,6 +210,8 @@ export function resolveProject(
 export type Status =
   | "error"
   | "blocked"
+  | "offline"
+  | "waiting-others"
   | "merged"
   | "closed"
   | "paused"
@@ -208,42 +264,25 @@ export function repoOfRemote(remote: string | null): string | null {
   return match === null ? null : `${match[1]!.toLowerCase()}/${match[2]!.toLowerCase()}`;
 }
 
-/** Comment ids that arrived since the PR was last handled. */
-export function newComments(pr: TrackedPr, snapshot: PrSnapshot): string[] {
-  const seen = new Set(pr.seenCommentIds);
-  return snapshot.otherCommentIds.filter((id) => !seen.has(id));
+/** Everything about a PR that, when it changes, means it must be looked at again. */
+export function signature(snapshot: PrSnapshot): string {
+  return [
+    snapshot.state,
+    snapshot.isDraft ? "draft" : "ready",
+    snapshot.updatedAt,
+    snapshot.headSha,
+    snapshot.checks,
+    [...snapshot.failingChecks].sort().join(","),
+    snapshot.reviewDecision ?? "",
+    snapshot.mergeable,
+    snapshot.unresolvedThreadIds.length,
+  ].join("|");
 }
 
-/**
- * A stable summary of what the shepherd could act on, or null when there is
- * nothing to act on.
- */
-export function fingerprint(pr: TrackedPr, snapshot: PrSnapshot): string | null {
-  if (snapshot.state !== "OPEN") return null;
-  const parts: string[] = [];
-  if (snapshot.checks === "FAILURE") {
-    parts.push(`checks:${snapshot.headSha}:${[...snapshot.failingChecks].sort().join(",")}`);
-  }
-  if (snapshot.mergeable === "CONFLICTING") parts.push(`conflict:${snapshot.headSha}`);
-  if (snapshot.unresolvedThreadIds.length > 0) {
-    parts.push(`threads:${[...snapshot.unresolvedThreadIds].sort().join(",")}`);
-  }
-  if (snapshot.reviewDecision === "CHANGES_REQUESTED") {
-    parts.push(`changes:${snapshot.changesRequestedReviewIds.at(-1) ?? ""}`);
-  }
-  const fresh = newComments(pr, snapshot);
-  if (fresh.length > 0) parts.push(`comments:${fresh.sort().join(",")}`);
-  return parts.length === 0 ? null : parts.join("|");
-}
-
-/** Whether a poll should wake the shepherd for this PR now. */
-export function shouldWake(pr: TrackedPr, snapshot: PrSnapshot): string | null {
-  if (pr.paused || pr.workingSince !== null) return null;
-  const print = fingerprint(pr, snapshot);
-  // Without a shepherd thread nothing was ever handled, whatever is stored.
-  const handled = pr.shepherdThreadId === null ? null : pr.handledFingerprint;
-  if (print === null || print === handled) return null;
-  return print;
+/** Whether the PR changed since its last assessment and should be triaged. */
+export function needsAssessment(pr: TrackedPr, snapshot: PrSnapshot): boolean {
+  if (pr.paused || pr.workingSince !== null || snapshot.state !== "OPEN") return false;
+  return signature(snapshot) !== pr.assessedSignature;
 }
 
 /** The one status the panel shows for a PR. */
@@ -255,8 +294,20 @@ export function statusOf(pr: TrackedPr): Status {
   if (pr.error !== null) return "error";
   if (pr.paused) return "paused";
   if (pr.workingSince !== null) return "working";
-  if (pr.outcome === "needs-you") return "needs-you";
-  if (pr.blocked !== null && fingerprint(pr, s) !== null) return "blocked";
+  if (pr.blocked !== null) return pr.blocked.kind === "machine" ? "offline" : "blocked";
+  // A shepherd turn that just ended is the latest assessment, even before
+  // its fresh baseline is taken.
+  const current = pr.rebaseline !== null || pr.assessedSignature === signature(s);
+  if (current) {
+    // The latest assessment is the state.
+    if (pr.outcome === "needs-you") return "needs-you";
+    if (pr.outcome === "waiting") return "waiting-others";
+    if (s.checks === "PENDING") return "ci-running";
+    if (s.isDraft) return "draft";
+    if (s.reviewDecision === "APPROVED") return "approved";
+    if (pr.outcome !== null) return "waiting-review";
+  }
+  // Not assessed yet at this state: what GitHub alone says.
   if (s.checks === "FAILURE") return "ci-failing";
   if (s.mergeable === "CONFLICTING") return "conflict";
   if (s.reviewDecision === "CHANGES_REQUESTED") return "changes-requested";
@@ -267,18 +318,16 @@ export function statusOf(pr: TrackedPr): Status {
   return "waiting-review";
 }
 
-/** One line for the shepherd agent saying what changed. */
-export function describeWake(pr: TrackedPr, snapshot: PrSnapshot): string[] {
+/** The PR's open problems, one line each, for the shepherd agent. */
+export function describeWake(snapshot: PrSnapshot): string[] {
   const lines: string[] = [];
   if (snapshot.checks === "FAILURE") {
-    lines.push(`CI is failing at ${snapshot.headSha.slice(0, 8)}: ${snapshot.failingChecks.join(", ") || "unknown checks"}.`);
+    lines.push(`CI is failing at ${snapshot.headSha.slice(0, 8)}: ${snapshot.failingChecks.join(", ") || "unnamed checks"}.`);
   }
   if (snapshot.mergeable === "CONFLICTING") lines.push(`The branch conflicts with ${snapshot.baseRef}.`);
   if (snapshot.reviewDecision === "CHANGES_REQUESTED") lines.push("A reviewer requested changes.");
   if (snapshot.unresolvedThreadIds.length > 0) {
     lines.push(`${snapshot.unresolvedThreadIds.length} review thread(s) are unresolved.`);
   }
-  const fresh = newComments(pr, snapshot).length;
-  if (fresh > 0) lines.push(`${fresh} new comment(s) from other people.`);
   return lines;
 }

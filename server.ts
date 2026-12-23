@@ -32,6 +32,7 @@ export const rpcContract = defineRpcContract({
   prs_remove: { input: z.object({ id: z.string() }), output: z.object({ removed: z.boolean() }) },
   prs_pause: { input: z.object({ id: z.string(), paused: z.boolean() }), output: z.object({ ok: z.boolean() }) },
   prs_check: { input: z.null(), output: z.object({ checked: z.number(), woken: z.number() }) },
+  prs_recheck: { input: z.object({ id: z.string() }), output: z.object({ ok: z.boolean() }) },
   prs_open_chat: { input: z.object({ id: z.string() }), output: z.object({ threadId: z.string() }) },
   prs_history: {
     input: z.object({ id: z.string() }),
@@ -90,14 +91,14 @@ export default async function plugin(bb: BbPluginApi) {
     providerId: {
       type: "string",
       label: "Shepherd provider",
-      description: "Provider for shepherd threads, as listed by `bb provider list`. Empty uses the project default.",
-      default: "",
+      description: "Provider for shepherd threads (the coding model), as listed by `bb provider list`. Empty uses the project default.",
+      default: "antigravity-cli",
     },
     model: {
       type: "string",
       label: "Shepherd model",
-      description: "Model for shepherd threads. Empty uses the provider default.",
-      default: "",
+      description: "Model for shepherd threads, woken only when triage escalates. Empty uses the provider default.",
+      default: "gemini-4-neon",
     },
     harvestLinks: {
       type: "boolean",
@@ -117,6 +118,26 @@ export default async function plugin(bb: BbPluginApi) {
         "One `owner/repo = project` per line (project name or id), for checkouts whose git remote is not the PR's repo or fork. Example: acme/kernel = kernel-checkout",
       experimental_multiline: true,
       default: "",
+    },
+    sidebarThreads: {
+      type: "select",
+      label: "Shepherd threads in the main thread list",
+      description: "The Shepherd page always shows every PR's conversation. This decides which shepherd threads also appear in bb's main thread list.",
+      options: ["needs-you", "never", "always"],
+      experimental_optionLabels: { "needs-you": "Only when they need you", never: "Never", always: "Always" },
+      default: "needs-you",
+    },
+    triageModel: {
+      type: "string",
+      label: "Triage model",
+      description: "Small model that looks at every change on a shepherded PR and decides whether the shepherd must act. Run through the triage command.",
+      default: "gemini-helium",
+    },
+    triageCommand: {
+      type: "string",
+      label: "Triage command",
+      description: "The Antigravity CLI on the bb server host (`agy`), run as `agy -p --model <triage model> --mode plan`.",
+      default: "agy",
     },
     ghCommand: {
       type: "string",
@@ -138,12 +159,19 @@ export default async function plugin(bb: BbPluginApi) {
       harvestLinks: s.harvestLinks,
       archiveOnMerge: s.archiveOnMerge,
       repoProjects: s.repoProjects,
+      sidebarThreads: (["never", "needs-you", "always"].includes(s.sidebarThreads) ? s.sidebarThreads : "needs-you") as EngineSettings["sidebarThreads"],
+      triageModel: s.triageModel.trim() || "gemini-helium",
+      triageCommand: s.triageCommand.trim() || "agy",
       pollMinutes: Math.max(2, s.pollMinutes || 10),
     };
   };
   await settings();
   const github = createGitHub(() => ghCommand);
   const shepherd = createShepherd(bb, github, settings, createHistory(bb));
+  // Settings are read on every use, so a changed visibility setting applies
+  // at the next sync; run one shortly after load to sort existing threads.
+  const firstSync = setTimeout(() => void shepherd.syncVisibility().catch(() => undefined), 5_000);
+  bb.onDispose(() => clearTimeout(firstSync));
 
   async function addFromText(
     ref: string,
@@ -170,6 +198,10 @@ export default async function plugin(bb: BbPluginApi) {
     prs_remove: async ({ id }) => ({ removed: await shepherd.remove(id) }),
     prs_pause: async ({ id, paused }) => ({ ok: (await shepherd.setPaused(id, paused)) !== null }),
     prs_check: () => shepherd.refresh(),
+    prs_recheck: async ({ id }) => {
+      await shepherd.recheck(id);
+      return { ok: true };
+    },
     prs_open_chat: async ({ id }) => ({ threadId: await shepherd.openChat(id) }),
     prs_history: async ({ id }) => ({ rows: await shepherd.historyRows(id) }),
     prs_projects: async () => ({
@@ -250,10 +282,10 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: REPORT_TOOL,
     description:
-      "Shepherd threads only: report how this turn on the PR ended. outcome is fixed, nothing-to-do, or needs-you (with the question in note).",
+      "Shepherd threads only: report how this turn on the PR ended. outcome is fixed, nothing-to-do, waiting (someone other than the user must act), or needs-you (with the question in note).",
     presentation: { label: { pending: "Reporting to the Shepherd", completed: "Reported to the Shepherd" } },
     parameters: z.object({
-      outcome: z.enum(["fixed", "nothing-to-do", "needs-you"]),
+      outcome: z.enum(["fixed", "nothing-to-do", "waiting", "needs-you"]),
       note: z.string().max(2000).describe("One or two sentences: what you did, or what you need from the user."),
       actions: z
         .array(z.string().max(300))
@@ -271,10 +303,14 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   // --- Thread events -----------------------------------------------------
+  // The panel shows a shepherd thread's live state (see shepherd.views), so
+  // every start and end of a shepherd turn refreshes it.
+  const changed = () => bb.realtime.publish(CHANGED, { at: Date.now() });
   bb.events.on("thread.idle", ({ thread, lastAssistantText }) => {
     void (async () => {
       if (await shepherd.isShepherdThread(thread.id)) {
-        await shepherd.turnEnded(thread.id, false);
+        await shepherd.turnEnded(thread.id, false, lastAssistantText);
+        changed();
       } else {
         await shepherd.harvest(thread.id, thread.projectId, lastAssistantText);
       }
@@ -283,10 +319,18 @@ export default async function plugin(bb: BbPluginApi) {
   // A turn in a shepherd thread the Shepherd did not start is the user
   // replying; it answers a pending "needs you".
   bb.events.on("thread.active", ({ thread }) => {
-    void shepherd.turnStarted(thread.id).catch(() => undefined);
+    void (async () => {
+      if (!(await shepherd.isShepherdThread(thread.id))) return;
+      await shepherd.turnStarted(thread.id);
+      changed();
+    })().catch(() => undefined);
   });
   bb.events.on("thread.failed", ({ thread }) => {
-    void shepherd.turnEnded(thread.id, true).catch(() => undefined);
+    void (async () => {
+      if (!(await shepherd.isShepherdThread(thread.id))) return;
+      await shepherd.turnEnded(thread.id, true);
+      changed();
+    })().catch(() => undefined);
   });
 
   // --- Poller ------------------------------------------------------------
@@ -308,10 +352,19 @@ export default async function plugin(bb: BbPluginApi) {
           new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true })),
         ]);
         if (signal.aborted) break;
-        await new Promise((resolve) => {
-          const timer = setTimeout(resolve, pollMinutes * 60_000);
-          signal.addEventListener("abort", () => { clearTimeout(timer); resolve(undefined); }, { once: true });
-        });
+        // Wait for the next round in one-minute steps; each step re-checks
+        // machines that PRs are waiting on (no GitHub call unless one is back).
+        for (let minute = 0; minute < pollMinutes && !signal.aborted; minute += 1) {
+          await new Promise((resolve) => {
+            const timer = setTimeout(resolve, 60_000);
+            signal.addEventListener("abort", () => { clearTimeout(timer); resolve(undefined); }, { once: true });
+          });
+          if (signal.aborted) break;
+          await Promise.race([
+            shepherd.retryOffline().catch((cause) => bb.log.warn(`offline retry failed: ${String(cause)}`)),
+            new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true })),
+          ]);
+        }
       }
     },
   });

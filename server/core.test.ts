@@ -8,12 +8,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   findPrLinks,
+  needsAssessment,
   parsePrRef,
   parseRepoMap,
   prId,
-  resolveProject,
+  questionIn,
   repoOfRemote,
-  shouldWake,
+  resolveProject,
+  signature,
   statusOf,
   type PrSnapshot,
   type TrackedPr,
@@ -69,6 +71,13 @@ function tracked(over: Partial<TrackedPr> = {}): TrackedPr {
     outcomeAt: null,
     workingSince: null,
     workingBy: null,
+    waitingChecks: [],
+    pendingReport: null,
+    assessedSignature: null,
+    baseline: null,
+    assessedAt: null,
+    rebaseline: null,
+    triageError: null,
     ...over,
   };
 }
@@ -92,65 +101,52 @@ test("maps git remotes to repos", () => {
   assert.equal(repoOfRemote(null), null);
 });
 
-test("a quiet PR never wakes the shepherd", () => {
-  assert.equal(shouldWake(tracked(), snap()), null);
-  assert.equal(shouldWake(tracked(), snap({ checks: "PENDING" })), null);
+test("any change on a PR gets assessed, including comments from anyone", () => {
+  const base = snap();
+  const assessed = tracked({ snapshot: base, assessedSignature: signature(base) });
+  assert.equal(needsAssessment(assessed, base), false);
+  assert.equal(needsAssessment(assessed, { ...base, updatedAt: "2026-12-23T01:00:00Z" }), true); // a comment, edit or label
+  assert.equal(needsAssessment(assessed, { ...base, headSha: "def" }), true);
+  assert.equal(needsAssessment(assessed, { ...base, checks: "FAILURE", failingChecks: ["lint"] }), true);
+  assert.equal(needsAssessment(assessed, { ...base, reviewDecision: "APPROVED" }), true);
+  assert.equal(needsAssessment(tracked(), base), true); // never assessed
 });
 
-test("failing CI wakes once per head commit", () => {
-  const failing = snap({ checks: "FAILURE", failingChecks: ["lint"] });
-  const print = shouldWake(tracked(), failing);
-  assert.notEqual(print, null);
-  assert.equal(shouldWake(tracked({ handledFingerprint: print, shepherdThreadId: "thr_1" }), failing), null);
-  assert.notEqual(shouldWake(tracked({ handledFingerprint: print, shepherdThreadId: "thr_1" }), { ...failing, headSha: "def456" }), null);
+test("paused, working or closed PRs are not assessed", () => {
+  const changed = snap({ updatedAt: "later" });
+  assert.equal(needsAssessment(tracked({ paused: true }), changed), false);
+  assert.equal(needsAssessment(tracked({ workingSince: "x" }), changed), false);
+  assert.equal(needsAssessment(tracked(), snap({ state: "MERGED" })), false);
 });
 
-test("only comments from other people, and only new ones, wake it", () => {
-  const pr = tracked({ seenCommentIds: ["c1"] });
-  assert.equal(shouldWake(pr, snap({ otherCommentIds: ["c1"] })), null);
-  assert.notEqual(shouldWake(pr, snap({ otherCommentIds: ["c1", "c2"] })), null);
+test("the latest assessment is the status while the PR is unchanged", () => {
+  const failing = snap({ checks: "FAILURE", failingChecks: ["readiness"] });
+  const at = signature(failing);
+  assert.equal(statusOf(tracked({ snapshot: failing, assessedSignature: at, outcome: "waiting" })), "waiting-others");
+  assert.equal(statusOf(tracked({ snapshot: failing, assessedSignature: at, outcome: "needs-you" })), "needs-you");
+  // Assessed as fine although CI is red (a cancelled run): calm, not "CI failing".
+  assert.equal(statusOf(tracked({ snapshot: failing, assessedSignature: at, outcome: "nothing-to-do" })), "waiting-review");
 });
 
-test("paused or working PRs are not woken", () => {
-  const failing = snap({ checks: "FAILURE" });
-  assert.equal(shouldWake(tracked({ paused: true }), failing), null);
-  assert.equal(shouldWake(tracked({ workingSince: "2026-12-22T00:00:00Z" }), failing), null);
-});
-
-test("merged PRs never wake", () => {
-  assert.equal(shouldWake(tracked(), snap({ state: "MERGED", checks: "FAILURE" })), null);
+test("a stale assessment never sticks: an unassessed change shows what GitHub says", () => {
+  const failing = snap({ checks: "FAILURE", failingChecks: ["build"] });
+  const old = signature(snap());
+  assert.equal(statusOf(tracked({ snapshot: failing, assessedSignature: old, outcome: "needs-you" })), "ci-failing");
 });
 
 test("statuses", () => {
   assert.equal(statusOf(tracked()), "unchecked");
   assert.equal(statusOf(tracked({ snapshot: snap() })), "waiting-review");
   assert.equal(statusOf(tracked({ snapshot: snap({ reviewDecision: "APPROVED" }) })), "approved");
-  assert.equal(statusOf(tracked({ snapshot: snap({ checks: "FAILURE" }) })), "ci-failing");
   assert.equal(statusOf(tracked({ snapshot: snap({ state: "MERGED" }) })), "merged");
   assert.equal(statusOf(tracked({ snapshot: snap(), workingSince: "x" })), "working");
   assert.equal(statusOf(tracked({ snapshot: snap(), error: "boom" })), "error");
+  assert.equal(statusOf(tracked({ snapshot: snap(), paused: true })), "paused");
 });
 
-test("needs-you holds until answered, even after CI goes green", () => {
-  const failing = snap({ checks: "FAILURE", failingChecks: ["e2e"] });
-  const print = shouldWake(tracked(), failing)!;
-  const asked = tracked({ snapshot: failing, handledFingerprint: print, outcome: "needs-you", outcomeFingerprint: print });
-  assert.equal(statusOf(asked), "needs-you");
-  assert.equal(statusOf({ ...asked, snapshot: snap({ checks: "PENDING" }) }), "needs-you");
-  assert.equal(statusOf({ ...asked, outcome: null }), "ci-failing");
-});
-
-test("a change marked handled without a shepherd thread is retried", () => {
-  const failing = snap({ checks: "FAILURE", failingChecks: ["lint"] });
-  const print = shouldWake(tracked(), failing)!;
-  assert.equal(shouldWake(tracked({ handledFingerprint: print, shepherdThreadId: null }), failing), print);
-  assert.equal(shouldWake(tracked({ handledFingerprint: print, shepherdThreadId: "thr_1" }), failing), null);
-});
-
-test("blocked shows only while there is something to do", () => {
-  const blocked = { kind: "machine" as const, message: "laptop is offline." };
-  assert.equal(statusOf(tracked({ snapshot: snap({ checks: "FAILURE" }), blocked })), "blocked");
-  assert.equal(statusOf(tracked({ snapshot: snap(), blocked })), "waiting-review");
+test("an offline machine is gray, a missing project is red", () => {
+  assert.equal(statusOf(tracked({ snapshot: snap(), blocked: { kind: "machine", message: "x", hostId: "h" } })), "offline");
+  assert.equal(statusOf(tracked({ snapshot: snap(), blocked: { kind: "project", message: "x" } })), "blocked");
 });
 
 test("repo map parsing", () => {
@@ -172,4 +168,11 @@ test("project resolution: pick, map, remote, fork", () => {
   assert.equal(resolveProject(tracked({ owner: "acme", repo: "linux", snapshot: fork }), projects, map)?.id, "p1");
   assert.equal(resolveProject(tracked({ projectId: "p2", snapshot: snap() }), projects, none)?.id, "p2");
   assert.equal(resolveProject(tracked({ owner: "x", repo: "y", snapshot: snap({ headRepo: "x/y" }) }), projects, none), null);
+});
+
+test("a reply that ends with a question is a question for the user", () => {
+  assert.equal(questionIn("I pushed nothing.\n\nWant me to post a comment on PR #7707?"), "Want me to post a comment on PR #7707?");
+  assert.equal(questionIn("**Will you run the test yourself?**\n"), "Will you run the test yourself?");
+  assert.equal(questionIn("Is this a question? No.\nDone."), null);
+  assert.equal(questionIn(null), null);
 });

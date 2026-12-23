@@ -37,9 +37,16 @@ the machines your projects live on (for the shepherd's pushes and replies).
 
 ## Use
 
-- Open **Shepherd** (the dog) in the left rail.
-- Turn on a PR's switch. Pick its project if it isn't matched automatically,
-  or map repos to projects in the plugin settings (`owner/repo = project`).
+- Open **Shepherd** (the dog) in the left rail. The left sidebar becomes your
+  PRs, grouped as Needs you, Shepherd at work, Waiting, Not shepherded and
+  Done; the main area shows the selected PR's shepherd conversation, live, so
+  you read and answer it there.
+- Each PR row has its options in the **⋯** menu and on right-click:
+  shepherding on/off, re-check now, project, open on GitHub, remove.
+- **+** adds a PR by URL; the search button lists your open PRs on GitHub that
+  are not listed yet.
+- Shepherd threads stay out of bb's main thread list unless they need you
+  (setting: "Shepherd threads in the main thread list").
 - `bb shepherd list | add | remove | on | off | project | scan | import-all | check`.
 
 ## Settings

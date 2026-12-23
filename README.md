@@ -4,6 +4,8 @@ A [bb](https://getbb.app) plugin that watches your GitHub pull requests, fixes
 the easy problems itself, and asks you about the rest, in one conversation
 per PR.
 
+![The Shepherd panel: PRs grouped into Needs you and Shepherd at work, each with a shepherding switch, a project picker and a Chat button](assets/screenshots/panel.png)
+
 ## What it does
 
 - **Lists every PR an agent opens.** Agents get a `shepherd_add_pr` tool and

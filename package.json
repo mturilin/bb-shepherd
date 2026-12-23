@@ -30,7 +30,10 @@
     ]
   },
   "bbMarketplace": {
-    "category": "code-and-reviews"
+    "category": "code-and-reviews",
+    "screenshots": [
+      "./assets/screenshots/panel.png"
+    ]
   },
   "dependencies": {
     "@radix-ui/react-slot": "^1.5.1",

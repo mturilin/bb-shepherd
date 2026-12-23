@@ -315,13 +315,14 @@ export function createShepherd(
   }
 
   /** Starts or messages the shepherd for a claimed wake; undoes the claim on failure. */
-  async function wake({ pr, snapshot, reasons, undo }: Wake): Promise<void> {
+  async function wake({ pr, snapshot, reasons, undo }: Wake): Promise<boolean> {
     try {
       const threadId = await ensureThread(pr, firstPrompt(pr, snapshot, reasons, await settings()));
       await update(pr.id, (stored) => {
         stored.blocked = null;
       });
       void history.log(pr.id, { kind: "woke", text: `Shepherd woken: ${reasons.join(" ")}`, threadId });
+      return true;
     } catch (cause) {
       const blocked = cause instanceof BlockedError ? cause.blocked : { kind: "start" as const, message: message(cause) };
       await update(pr.id, (stored) => {
@@ -331,6 +332,7 @@ export function createShepherd(
         stored.blocked = blocked;
       });
       void history.log(pr.id, { kind: "blocked", text: `Could not start: ${blocked.message}` });
+      return false;
     }
   }
 
@@ -392,6 +394,8 @@ export function createShepherd(
         }
         const print = shouldWake(pr, result);
         if (print === null) continue;
+        // Without a project the start would fail; the reason is already shown.
+        if (pr.blocked?.kind === "project" && pr.shepherdThreadId === null) continue;
         const undo = {
           handledFingerprint: pr.handledFingerprint,
           seenCommentIds: pr.seenCommentIds,
@@ -412,9 +416,10 @@ export function createShepherd(
       await bb.sdk.threads.archive({ threadId }).catch(() => undefined);
     }
     for (const [id, event] of logs) void history.log(id, event);
-    for (const claimed of toWake) await wake(claimed);
+    let woken = 0;
+    for (const claimed of toWake) if (await wake(claimed)) woken += 1;
     await refreshTimelines(targets.map((pr) => pr.id)).catch((cause) => bb.log.warn(`timeline refresh failed: ${message(cause)}`));
-    return { checked: results.size, woken: toWake.length };
+    return { checked: results.size, woken };
   }
 
   /** Records what a shepherd thread reported about its PR. */

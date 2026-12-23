@@ -86,7 +86,7 @@ function StatusChip({ status }: { status: Status }) {
   const { label, tone } = STATUS[status];
   return (
     <span className={cn("inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-xs font-medium", TONE_CLASS[tone])}>
-      {status === "working" ? <Icon name="Loader" className="mr-1 size-3 animate-spin" /> : null}
+      {status === "working" ? <Icon name="Loading" className="mr-1 size-3 animate-spin" /> : null}
       {label}
     </span>
   );
@@ -119,26 +119,26 @@ function ShepherdSwitch({ on, onToggle }: { on: boolean; onToggle: () => void })
 type Project = { id: string; name: string };
 
 const HISTORY_ICON: Record<string, string> = {
-  listed: "ListPlus",
-  on: "Power",
-  off: "PowerOff",
-  project: "Folder",
+  listed: "Plus",
+  on: "Eye",
+  off: "EyeOff",
+  project: "FolderOpen",
   woke: "Bell",
-  blocked: "CircleAlert",
-  report: "Flag",
-  action: "Wrench",
+  blocked: "Alert",
+  report: "CircleCheck",
+  action: "EditFile",
   replied: "MessageSquare",
-  "no-report": "CircleHelp",
+  "no-report": "CircleQuestion",
   done: "CircleCheck",
-  commit: "GitCommitHorizontal",
-  comment: "MessageCircle",
+  commit: "DiffModified",
+  comment: "MessageSquare",
   review: "Eye",
-  label: "Tag",
+  label: "ListView",
   "force-push": "GitBranch",
   merged: "GitMerge",
   closed: "CircleX",
   reopened: "RotateCcw",
-  ready: "CircleDot",
+  ready: "GitPullRequest",
 };
 
 function when(iso: string): string {
@@ -170,7 +170,7 @@ function PrHistory({ id }: { id: string }) {
       {rows.map((row, index) => (
         <li key={`${row.at}-${index}`} className="flex items-start gap-2 text-xs">
           <Icon
-            name={HISTORY_ICON[row.kind] ?? "Dot"}
+            name={HISTORY_ICON[row.kind] ?? "Minus"}
             className={cn("mt-0.5 size-3.5 shrink-0", row.byShepherd ? "text-primary" : "text-muted-foreground")}
           />
           <span className="w-24 shrink-0 tabular-nums text-muted-foreground">{when(row.at)}</span>
@@ -448,7 +448,7 @@ function ShepherdPage() {
             disabled={busy !== null}
             onClick={() => run("check", async () => { await rpc.call("prs_check"); refetch(); })}
           >
-            <Icon name="RefreshCw" className={cn("size-4", busy === "check" && "animate-spin")} />
+            <Icon name="ArrowReloadHorizontal" className={cn("size-4", busy === "check" && "animate-spin")} />
           </Button>
         </form>
         {error === null ? null : (

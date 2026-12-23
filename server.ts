@@ -294,12 +294,20 @@ export default async function plugin(bb: BbPluginApi) {
     async start(signal) {
       while (!signal.aborted) {
         const { pollMinutes } = await settings();
-        try {
-          const { checked, woken } = await shepherd.refresh();
-          if (woken > 0) bb.log.info(`checked ${checked} PRs, woke ${woken} shepherds`);
-        } catch (cause) {
-          bb.log.warn(`poll failed: ${cause instanceof Error ? cause.message : String(cause)}`);
-        }
+        // A round (gh calls, starting threads) can take minutes. bb gives a
+        // stopping service only a short window, so stop waiting for the round
+        // on abort; it finishes on its own, and its writes are serialized.
+        const round = shepherd.refresh().then(
+          ({ checked, woken }) => {
+            if (woken > 0) bb.log.info(`checked ${checked} PRs, woke ${woken} shepherds`);
+          },
+          (cause) => bb.log.warn(`poll failed: ${cause instanceof Error ? cause.message : String(cause)}`),
+        );
+        await Promise.race([
+          round,
+          new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true })),
+        ]);
+        if (signal.aborted) break;
         await new Promise((resolve) => {
           const timer = setTimeout(resolve, pollMinutes * 60_000);
           signal.addEventListener("abort", () => { clearTimeout(timer); resolve(undefined); }, { once: true });

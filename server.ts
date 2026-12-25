@@ -34,6 +34,15 @@ export const rpcContract = defineRpcContract({
   prs_check: { input: z.null(), output: z.object({ checked: z.number(), woken: z.number() }) },
   prs_recheck: { input: z.object({ id: z.string() }), output: z.object({ ok: z.boolean() }) },
   prs_open_chat: { input: z.object({ id: z.string() }), output: z.object({ threadId: z.string() }) },
+  prs_history_item: {
+    input: z.object({ id: z.string(), kind: z.string(), nodeId: z.string().nullable(), sha: z.string().nullable() }),
+    output: z.object({
+      body: z.string(),
+      comments: z.array(z.object({ path: z.string(), line: z.number().nullable(), body: z.string() })),
+      files: z.array(z.object({ name: z.string(), additions: z.number(), deletions: z.number() })),
+    }),
+  },
+  prs_seen: { input: z.object({ id: z.string() }), output: z.object({ ok: z.boolean() }) },
   prs_history: {
     input: z.object({ id: z.string() }),
     output: z.object({ rows: z.array(looseJson) as z.ZodType<HistoryRow[]> }),
@@ -188,6 +197,9 @@ export default async function plugin(bb: BbPluginApi) {
     return shepherd.find(parsed === null ? input : `${parsed.owner}/${parsed.repo}#${parsed.number}`);
   }
 
+  // Expanded history items, fetched once per load: their text rarely changes.
+  const details = new Map<string, Awaited<ReturnType<typeof github.detail>>>();
+
   // --- Panel RPC ---------------------------------------------------------
   bb.rpc.register(rpcContract, {
     prs_list: async () => ({ prs: await shepherd.views() }),
@@ -204,6 +216,21 @@ export default async function plugin(bb: BbPluginApi) {
     },
     prs_open_chat: async ({ id }) => ({ threadId: await shepherd.openChat(id) }),
     prs_history: async ({ id }) => ({ rows: await shepherd.historyRows(id) }),
+    prs_history_item: async ({ id, kind, nodeId, sha }) => {
+      const pr = await shepherd.find(id);
+      if (pr === null) throw new Error(`Shepherd does not track ${id}.`);
+      const key = `${kind}:${nodeId ?? ""}:${sha ?? ""}`;
+      const cached = details.get(key);
+      if (cached !== undefined) return cached;
+      const detail = await github.detail(pr, { kind, ...(nodeId ? { nodeId } : {}), ...(sha ? { sha } : {}) });
+      details.set(key, detail);
+      if (details.size > 500) details.delete(details.keys().next().value!);
+      return detail;
+    },
+    prs_seen: async ({ id }) => {
+      await shepherd.markSeen(id);
+      return { ok: true };
+    },
     prs_projects: async () => ({
       projects: (await shepherd.projectChoices()).map(({ id, name }) => ({ id, name })),
     }),

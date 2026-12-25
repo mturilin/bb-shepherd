@@ -21,7 +21,7 @@
 // a lightning bolt.
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import { definePluginApp, ThreadChat, UrlLink, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, Markdown, ThreadChat, UrlLink, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
 import type { HistoryRow, PrView, rpcContract, Status } from "./server";
 import { Button } from "@/components/ui/button";
@@ -73,19 +73,24 @@ const STATUS: Record<Status, { label: string; tone: Tone }> = {
   "waiting-review": { label: "Waiting for review", tone: "muted" },
   draft: { label: "Draft", tone: "muted" },
   approved: { label: "Approved", tone: "good" },
-  paused: { label: "Shepherding off", tone: "muted" },
+  paused: { label: "Off", tone: "muted" },
+  new: { label: "New", tone: "active" },
   unchecked: { label: "Checking…", tone: "muted" },
   merged: { label: "Merged", tone: "good" },
   closed: { label: "Closed", tone: "muted" },
 };
 
+/** Sidebar sections, top to bottom. */
 const GROUPS: Array<{ title: string; statuses: Status[] }> = [
+  { title: "New", statuses: ["new"] },
   { title: "Needs you", statuses: ["needs-you", "blocked", "error"] },
-  { title: "Shepherd at work", statuses: ["working", "ci-failing", "conflict", "changes-requested", "comments"] },
+  { title: "At work", statuses: ["working", "ci-failing", "conflict", "changes-requested", "comments"] },
   { title: "Waiting", statuses: ["waiting-others", "offline", "ci-running", "waiting-review", "draft", "approved", "unchecked"] },
-  { title: "Not shepherded", statuses: ["paused"] },
+  { title: "Off", statuses: ["paused"] },
   { title: "Done", statuses: ["merged", "closed"] },
 ];
+/** Sections folded until opened. */
+const FOLDED = new Set(["Off", "Done"]);
 
 const TONE_CLASS: Record<Tone, string> = {
   critical: "bg-destructive/15 text-destructive",
@@ -165,11 +170,90 @@ function when(iso: string): string {
 }
 
 /** The PR's history: the Shepherd's own events merged with its cached GitHub timeline. */
-function PrHistory({ id }: { id: string }) {
+type Detail = { body: string; comments: Array<{ path: string; line: number | null; body: string }>; files: Array<{ name: string; additions: number; deletions: number }> };
+
+/** One history entry; click to expand in place, with its full text and links. */
+function HistoryEntry({ prId, row }: { prId: string; row: HistoryRow }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
+  const [open, setOpen] = useState(false);
+  const [detail, setDetail] = useState<Detail | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const expandable = row.source === "shepherd" ? row.text.length > 90 || row.threadId !== null : ["comment", "review", "commit"].includes(row.kind) || row.url !== null;
+  const toggle = () => {
+    if (!expandable) return;
+    const next = !open;
+    setOpen(next);
+    if (next && detail === null && row.source === "github" && ["comment", "review", "commit"].includes(row.kind)) {
+      rpc.call("prs_history_item", { id: prId, kind: row.kind, nodeId: row.nodeId, sha: row.sha }).then(setDetail, (cause) =>
+        setFailed(cause instanceof Error ? cause.message : String(cause)),
+      );
+    }
+  };
+  const who = row.source === "shepherd" || (row.byShepherd && row.kind === "commit") ? "🐕" : row.actor;
+  return (
+    <li className={cn("relative py-1 text-xs", open && "-ml-1 my-1 rounded-md border border-border bg-background px-2 py-1.5")}>
+      <span
+        aria-hidden
+        className={cn("absolute top-2.5 size-1.5 rounded-full", open ? "-left-3" : "-left-[13px]", row.byShepherd ? "bg-primary" : "bg-muted-foreground/60")}
+      />
+      <button type="button" onClick={toggle} className={cn("w-full text-left", expandable && "cursor-pointer")} aria-expanded={expandable ? open : undefined}>
+        <span className="mr-1 tabular-nums text-muted-foreground">{when(row.at)}</span>
+        {who ? <span className={cn("mr-1 font-medium", row.byShepherd && "text-primary")}>{who}</span> : null}
+        <span className={cn(open ? "text-foreground" : "text-muted-foreground", !open && "line-clamp-2")}>{row.text}</span>
+        {expandable ? <span className="ml-1 text-muted-foreground/60">{open ? "▾" : "▸"}</span> : null}
+      </button>
+      {open ? (
+        <div className="mt-1.5 space-y-1.5">
+          {failed !== null ? <p className="text-destructive">{failed}</p> : null}
+          {row.source === "github" && ["comment", "review", "commit"].includes(row.kind) && detail === null && failed === null ? (
+            <p className="text-muted-foreground">Loading…</p>
+          ) : null}
+          {detail?.body ? (
+            <div className="max-h-64 overflow-y-auto border-l-2 border-border pl-2 text-[12px]">
+              <Markdown content={detail.body.slice(0, 6000)} />
+            </div>
+          ) : null}
+          {detail?.comments.map((comment, index) => (
+            <div key={index} className="border-l-2 border-border pl-2 text-muted-foreground">
+              <span className="font-mono text-[11px]">{comment.path}{comment.line !== null ? `:${comment.line}` : ""}</span> — {comment.body.slice(0, 400)}
+            </div>
+          ))}
+          {detail && detail.files.length > 0 ? (
+            <div className="space-y-0.5">
+              {detail.files.map((file) => (
+                <div key={file.name} className="flex gap-1.5 font-mono text-[11px]">
+                  <span className="min-w-0 flex-1 truncate">{file.name}</span>
+                  <span className="text-emerald-600 dark:text-emerald-400">+{file.additions}</span>
+                  <span className="text-destructive">−{file.deletions}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          <div className="flex gap-3 text-[11px] text-primary">
+            {row.threadId !== null ? (
+              <button type="button" className="hover:underline" onClick={() => navigate.toThread(row.threadId!)}>
+                Open in thread ↗
+              </button>
+            ) : null}
+            {row.url !== null ? (
+              <UrlLink href={row.url} className="hover:underline">
+                {row.kind === "commit" ? "Diff on GitHub ↗" : "GitHub ↗"}
+              </UrlLink>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
+/** The PR's history: the Shepherd's own events and its cached GitHub timeline, newest first. */
+function PrHistory({ id }: { id: string }) {
+  const rpc = useRpc<typeof rpcContract>();
   const [rows, setRows] = useState<HistoryRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [all, setAll] = useState(false);
   const load = useCallback(() => {
     rpc.call("prs_history", { id }).then(
       (result) => setRows(result.rows),
@@ -180,41 +264,26 @@ function PrHistory({ id }: { id: string }) {
   useRealtime("history-changed", (payload: unknown) => {
     if ((payload as { id?: string } | null)?.id === id) load();
   });
-  if (error !== null) return <p className="ml-7 mt-2 text-xs text-destructive">{error}</p>;
-  if (rows === null) return <p className="ml-7 mt-2 text-xs text-muted-foreground">Loading history…</p>;
-  if (rows.length === 0) return <p className="ml-7 mt-2 text-xs text-muted-foreground">Nothing yet.</p>;
+  if (error !== null) return <p className="px-1 text-xs text-destructive">{error}</p>;
+  if (rows === null) return <p className="px-1 text-xs text-muted-foreground">Loading…</p>;
+  if (rows.length === 0) return <p className="px-1 text-xs text-muted-foreground">Nothing yet.</p>;
+  const shown = all ? rows : rows.slice(0, 12);
   return (
-    <ol className="ml-7 mt-2 max-h-80 space-y-1.5 overflow-y-auto border-l border-border pl-3">
-      {rows.map((row, index) => (
-        <li key={`${row.at}-${index}`} className="flex items-start gap-2 text-xs">
-          <Icon
-            name={HISTORY_ICON[row.kind] ?? "Minus"}
-            className={cn("mt-0.5 size-3.5 shrink-0", row.byShepherd ? "text-primary" : "text-muted-foreground")}
-          />
-          <span className="w-24 shrink-0 tabular-nums text-muted-foreground">{when(row.at)}</span>
-          <span className="min-w-0 flex-1">
-            {row.byShepherd && row.source === "github" ? <span className="mr-1 font-medium text-primary">🐕 shepherd</span> : null}
-            {row.source === "shepherd" ? <span className="mr-1 font-medium text-primary">🐕</span> : null}
-            {row.actor !== null && !(row.byShepherd && row.source === "github") ? (
-              <span className="mr-1 font-medium">{row.actor}</span>
-            ) : null}
-            <span className="text-muted-foreground">{row.text}</span>
-            {row.url !== null ? (
-              <UrlLink href={row.url} className="ml-1 text-primary hover:underline">
-                GitHub
-              </UrlLink>
-            ) : null}
-            {row.threadId !== null ? (
-              <button type="button" className="ml-1 text-primary hover:underline" onClick={() => navigate.toThread(row.threadId!)}>
-                thread
-              </button>
-            ) : null}
-          </span>
-        </li>
-      ))}
-    </ol>
+    <div>
+      <ol className="relative ml-3 border-l border-border pl-3">
+        {shown.map((row, index) => (
+          <HistoryEntry key={`${row.at}-${row.kind}-${index}`} prId={id} row={row} />
+        ))}
+      </ol>
+      {rows.length > shown.length ? (
+        <button type="button" className="mt-1 px-1 text-xs text-muted-foreground hover:text-foreground" onClick={() => setAll(true)}>
+          Show all {rows.length} ›
+        </button>
+      ) : null}
+    </div>
   );
 }
+
 
 
 /** The one line that explains a PR's status, or null. */
@@ -249,11 +318,11 @@ const DOT: Record<Tone, string> = {
 };
 
 /** The status a row shows: GitHub's own when shepherding is off. */
-const shownStatus = (pr: PrView): Status => (pr.paused ? pr.githubStatus : pr.status);
+const shownStatus = (pr: PrView): Status => (pr.status === "new" ? "new" : pr.paused ? pr.githubStatus : pr.status);
 
 /** The most urgent PR, opened when the page has none selected. */
 function firstPr(prs: PrView[]): PrView | null {
-  for (const group of GROUPS) {
+  for (const group of [GROUPS[1]!, GROUPS[2]!, GROUPS[0]!, GROUPS[3]!]) {
     const found = prs.find((pr) => group.statuses.includes(pr.status));
     if (found !== undefined) return found;
   }
@@ -305,15 +374,22 @@ const CONTEXT: Menu = {
 function PrMenuItems({ pr, projects, menu, report }: { pr: PrView; projects: Project[]; menu: Menu; report: (cause: unknown) => void }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
-  const { Item, Check, Separator, Sub, SubTrigger, SubContent, Radios, Radio } = menu;
+  const { Item, Separator, Sub, SubTrigger, SubContent, Radios, Radio } = menu;
   const open = pr.snapshot?.state === "OPEN";
   const call = (work: Promise<unknown>) => void work.catch(report);
   const matched = pr.projectId === null && pr.projectName !== null ? ` (${pr.projectName})` : " (no match)";
   return (
     <>
-      <Check checked={!pr.paused} onCheckedChange={(on) => call(rpc.call("prs_pause", { id: pr.id, paused: on !== true }))}>
-        Shepherding
-      </Check>
+      <Item onSelect={() => call(rpc.call("prs_pause", { id: pr.id, paused: !pr.paused }))}>
+        <Icon name={pr.paused ? "Eye" : "EyeOff"} className="size-4" />
+        {pr.paused ? "Start shepherding" : "Stop shepherding"}
+      </Item>
+      {pr.status === "new" ? (
+        <Item onSelect={() => call(rpc.call("prs_seen", { id: pr.id }))}>
+          <Icon name="Check" className="size-4" />
+          Not now
+        </Item>
+      ) : null}
       <Item
         disabled={pr.paused || !open || pr.status === "working"}
         onSelect={() => call(rpc.call("prs_recheck", { id: pr.id }))}
@@ -393,8 +469,37 @@ const LOUD: ReadonlySet<Status> = new Set<Status>([
   "offline",
 ]);
 
-/** CI, review and shepherd glyphs for the card's third line. */
-function CardGlyphs({ pr }: { pr: PrView }) {
+/** The dog on a card: shepherding's on/off switch. */
+function DogToggle({ pr, report }: { pr: PrView; report: (cause: unknown) => void }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const on = !pr.paused;
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      aria-label={on ? "Shepherding on: click to stop" : "Shepherding off: click to start"}
+      title={on ? "Shepherding on: click to stop" : "Shepherding off: click to start"}
+      onClick={(event) => {
+        event.stopPropagation();
+        rpc.call("prs_pause", { id: pr.id, paused: on }).catch(report);
+      }}
+      className={cn(
+        "pointer-events-auto relative inline-flex h-[18px] w-7 shrink-0 items-center justify-center rounded-full transition-colors",
+        on ? "bg-primary/15 ring-1 ring-inset ring-primary/40" : "opacity-60 ring-1 ring-inset ring-border grayscale hover:opacity-100",
+      )}
+    >
+      {pr.status === "working" ? (
+        <Icon name="Loading" className="size-3 animate-spin text-primary" />
+      ) : (
+        <Icon name="shepherd/dog" className={cn("size-3", on ? "text-primary" : "text-muted-foreground")} />
+      )}
+    </button>
+  );
+}
+
+/** CI and review glyphs, then the dog switch, for the card's third line. */
+function CardGlyphs({ pr, report }: { pr: PrView; report: (cause: unknown) => void }) {
   const s = pr.snapshot;
   const glyph = (name: string, label: string, className: string) => (
     <span title={label} className="inline-flex">
@@ -415,13 +520,7 @@ function CardGlyphs({ pr }: { pr: PrView }) {
       ) : s?.reviewDecision === "CHANGES_REQUESTED" ? (
         <span className="text-[10px] leading-none text-amber-600 dark:text-amber-400">changes</span>
       ) : null}
-      {pr.status === "working" ? (
-        glyph("Loading", "Shepherd at work", "animate-spin text-primary")
-      ) : pr.paused ? (
-        glyph("EyeOff", "Shepherding off", "text-muted-foreground/50")
-      ) : (
-        glyph("shepherd/dog", "Shepherding on", "text-primary/80")
-      )}
+      {s === null || s.state === "OPEN" ? <DogToggle pr={pr} report={report} /> : null}
     </span>
   );
 }
@@ -439,10 +538,11 @@ function PrRow({
   report: (cause: unknown) => void;
 }) {
   const navigate = useBbNavigate();
+  const rpc = useRpc<typeof rpcContract>();
   const shown = shownStatus(pr);
   const { label, tone } = STATUS[shown];
   const detail = detailOf(pr);
-  const quiet = pr.paused || shown === "merged" || shown === "closed";
+  const quiet = (pr.paused && shown !== "new") || shown === "merged" || shown === "closed";
   const loud = !pr.paused && LOUD.has(shown);
   return (
     <ContextMenu>
@@ -463,10 +563,14 @@ function PrRow({
           />
           <div className="pointer-events-none relative flex h-5 min-w-0 items-center gap-1.5">
             <span className="flex min-w-0 flex-1 items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-              <Icon name="GitPullRequest" className="size-3 shrink-0" />
+              {shown === "new" ? (
+                <span aria-label="New" className="size-1.5 shrink-0 rounded-full bg-primary" />
+              ) : (
+                <Icon name="GitPullRequest" className="size-3 shrink-0" />
+              )}
               <span className="min-w-0 truncate">{pr.projectName ?? `${pr.owner}/${pr.repo}`}</span>
             </span>
-            <span className="relative flex h-5 min-w-14 shrink-0 items-center justify-end">
+            <span className={cn("relative flex h-5 shrink-0 items-center justify-end", shown === "new" ? "min-w-20" : "min-w-14")}>
               <span
                 className={cn(
                   "text-[11px] tabular-nums transition-opacity duration-150 group-hover/card:opacity-0 group-has-[[data-state=open]]/card:opacity-0",
@@ -475,6 +579,34 @@ function PrRow({
               >
                 {loud ? label : shortAge(pr.snapshot?.updatedAt ?? pr.checkedAt)}
               </span>
+              {shown === "new" ? (
+                <span className="pointer-events-auto absolute inset-y-0 right-6 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/card:opacity-100">
+                  <button
+                    type="button"
+                    title="Not now: keep it listed, off"
+                    aria-label={`Not now: ${pr.repo}#${pr.number}`}
+                    className="flex size-6 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      rpc.call("prs_seen", { id: pr.id }).catch(report);
+                    }}
+                  >
+                    <Icon name="Check" className="size-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    title="Remove from Shepherd"
+                    aria-label={`Remove ${pr.repo}#${pr.number}`}
+                    className="flex size-6 items-center justify-center rounded text-muted-foreground hover:text-destructive"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      rpc.call("prs_remove", { id: pr.id }).catch(report);
+                    }}
+                  >
+                    <Icon name="X" className="size-3.5" />
+                  </button>
+                </span>
+              ) : null}
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <button
@@ -503,7 +635,7 @@ function PrRow({
           <div className="pointer-events-none relative mt-0.5 flex h-4 items-center gap-1.5 text-[11px] text-muted-foreground">
             <Icon name="GitBranch" className="size-3 shrink-0 text-muted-foreground/60" />
             <span className="min-w-0 flex-1 truncate font-mono">{pr.snapshot?.headRef ?? `${pr.owner}/${pr.repo}`}</span>
-            <CardGlyphs pr={pr} />
+            <CardGlyphs pr={pr} report={report} />
           </div>
         </li>
       </ContextMenuTrigger>
@@ -525,7 +657,7 @@ function PrSidebar({ subPath }: PluginNavPanelProps) {
   const [ref, setRef] = useState("");
   const [found, setFound] = useState<Untracked | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ Done: true });
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(Object.fromEntries([...FOLDED].map((title) => [title, true])));
 
   const run = async (name: string, work: () => Promise<void>) => {
     setBusy(name);
@@ -672,64 +804,240 @@ function PrSidebar({ subPath }: PluginNavPanelProps) {
   );
 }
 
-/** The selected PR: a slim header, then its shepherd conversation. */
-function PrConversation({ id }: { id: string }) {
-  const { rpc, prs, error, report } = usePrs();
-  const [showHistory, setShowHistory] = useState(false);
-  const [starting, setStarting] = useState(false);
-  const pr = prs?.find((candidate) => candidate.id === id) ?? null;
-  if (prs === null) return <div className="p-6 text-sm text-muted-foreground">Loading…</div>;
-  if (pr === null) return <div className="p-6 text-sm text-muted-foreground">Shepherd does not list {id}.</div>;
+/** A right-sidebar section with a title that folds it. */
+function Section({ title, children, defaultOpen = true }: { title: ReactNode; children: ReactNode; defaultOpen?: boolean }) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <section className="border-b border-border px-3 py-2.5 last:border-b-0">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="flex w-full items-center gap-1.5 pb-1.5 text-left text-xs font-semibold text-foreground"
+      >
+        <span className="flex-1">{title}</span>
+        <Icon name={open ? "ChevronUp" : "ChevronDown"} className="size-3.5 text-muted-foreground" />
+      </button>
+      {open ? children : null}
+    </section>
+  );
+}
+
+/** A labelled on/off switch. */
+function Switch({ on, onToggle, disabled = false }: { on: boolean; onToggle: () => void; disabled?: boolean }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      disabled={disabled}
+      onClick={onToggle}
+      className={cn(
+        "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
+        on ? "bg-emerald-500" : "bg-muted-foreground/30",
+      )}
+    >
+      <span className={cn("inline-block size-4 rounded-full bg-background shadow transition-transform", on ? "translate-x-4" : "translate-x-0.5")} />
+    </button>
+  );
+}
+
+/** Everything about the selected PR, beside its conversation. */
+function PrDetails({ pr, projects, report }: { pr: PrView; projects: Project[]; report: (cause: unknown) => void }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const s = pr.snapshot;
+  const open = s?.state === "OPEN";
   const shown = shownStatus(pr);
   const detail = detailOf(pr);
-  const start = async () => {
-    setStarting(true);
+  const call = (work: Promise<unknown>) => void work.catch(report);
+  const matched = pr.projectId === null && pr.projectName !== null ? ` (${pr.projectName})` : " (no match)";
+  return (
+    <aside className="flex w-72 shrink-0 flex-col overflow-y-auto border-l border-border bg-sidebar/40" aria-label="PR details">
+      <Section title="Shepherding">
+        <div className="flex items-center gap-2.5 px-1">
+          <Switch on={!pr.paused} disabled={!open} onToggle={() => call(rpc.call("prs_pause", { id: pr.id, paused: !pr.paused }))} />
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-semibold">{pr.paused ? "Off" : "On"}</div>
+            <div className="text-[11px] text-muted-foreground">
+              {pr.paused ? "Listed only. Nothing is watched." : "Watches every change and fixes easy problems."}
+            </div>
+          </div>
+        </div>
+        {pr.paused || !open ? null : (
+          <Button
+            variant="outline"
+            size="sm"
+            className="mt-2 h-7"
+            disabled={pr.status === "working"}
+            onClick={() => call(rpc.call("prs_recheck", { id: pr.id }))}
+          >
+            <Icon name="ArrowReloadHorizontal" className="size-3.5" />
+            Re-check now
+          </Button>
+        )}
+      </Section>
+      <Section title="Status">
+        <div className="space-y-1.5 px-1 text-xs">
+          <StatusChip status={shown} />
+          {detail ? <p className="leading-relaxed">{detail}</p> : null}
+          <p className="text-[11px] text-muted-foreground">
+            {pr.outcomeAt ? `Assessed ${ago(pr.outcomeAt)} · ` : ""}checked {ago(pr.checkedAt)}
+          </p>
+        </div>
+      </Section>
+      <Section title="Pull request">
+        <dl className="grid grid-cols-[76px_minmax(0,1fr)] gap-x-2 gap-y-1.5 px-1 text-xs">
+          <dt className="text-muted-foreground">Project</dt>
+          <dd className="min-w-0">
+            <select
+              aria-label="Project this PR is shepherded in"
+              value={pr.projectId ?? ""}
+              onChange={(event) => call(rpc.call("prs_set_project", { id: pr.id, projectId: event.target.value === "" ? null : event.target.value }))}
+              className="w-full truncate rounded border border-border bg-transparent px-1 py-0.5 text-xs"
+            >
+              <option value="">{`Auto${matched}`}</option>
+              {projects.map((project) => (
+                <option key={project.id} value={project.id}>
+                  {project.name}
+                </option>
+              ))}
+            </select>
+          </dd>
+          <dt className="text-muted-foreground">Branch</dt>
+          <dd className="truncate font-mono">{s?.headRef ?? "—"}</dd>
+          <dt className="text-muted-foreground">Review</dt>
+          <dd>{s?.reviewDecision === "APPROVED" ? "Approved" : s?.reviewDecision === "CHANGES_REQUESTED" ? "Changes requested" : s?.reviewDecision === "REVIEW_REQUIRED" ? "Required" : "—"}</dd>
+          <dt className="text-muted-foreground">Mergeable</dt>
+          <dd>{s?.mergeable === "MERGEABLE" ? "Yes" : s?.mergeable === "CONFLICTING" ? "Conflicts" : "Checking"}</dd>
+          <dt className="text-muted-foreground">Threads</dt>
+          <dd>{s ? `${s.unresolvedThreadIds.length} unresolved` : "—"}</dd>
+        </dl>
+      </Section>
+      <Section title={`Checks${s ? ` · ${s.checks === "SUCCESS" ? "passing" : s.checks === "FAILURE" ? "failing" : s.checks === "PENDING" ? "running" : "none"}` : ""}`}>
+        <div className="space-y-1 px-1 text-xs">
+          {s === null || s.failingChecks.length === 0 ? (
+            <p className="text-muted-foreground">{s?.checks === "PENDING" ? "Checks are running." : s?.checks === "SUCCESS" ? "All checks passed." : "No failing checks."}</p>
+          ) : (
+            s.failingChecks.map((name) => (
+              <div key={name} className="flex items-center gap-1.5">
+                <span className="size-1.5 shrink-0 rounded-full bg-destructive" />
+                <span className="truncate">{name}</span>
+              </div>
+            ))
+          )}
+        </div>
+      </Section>
+      <Section title="History">
+        <PrHistory id={pr.id} />
+      </Section>
+    </aside>
+  );
+}
+
+/** The selected PR: its conversation (or a prompt to turn shepherding on), with its details on the right. */
+function PrScreen({ id }: { id: string }) {
+  const { rpc, prs, error, report } = usePrs();
+  const projects = useProjects(report);
+  const [busy, setBusy] = useState(false);
+  const pr = prs?.find((candidate) => candidate.id === id) ?? null;
+  useEffect(() => {
+    if (pr !== null && pr.seenAt === null) rpc.call("prs_seen", { id: pr.id }).catch(() => undefined);
+  }, [rpc, pr?.id, pr?.seenAt]);
+  if (prs === null) return <div className="p-6 text-sm text-muted-foreground">Loading…</div>;
+  if (pr === null) return <div className="p-6 text-sm text-muted-foreground">Shepherd does not list {id}.</div>;
+  const run = async (work: () => Promise<unknown>) => {
+    setBusy(true);
     try {
-      await rpc.call("prs_open_chat", { id: pr.id });
+      await work();
     } catch (cause) {
       report(cause);
     } finally {
-      setStarting(false);
+      setBusy(false);
     }
   };
+  const open = pr.snapshot?.state === "OPEN";
+  const matched = pr.projectId === null && pr.projectName !== null ? ` (${pr.projectName})` : " (no match)";
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col">
-      <header className="shrink-0 border-b border-border px-4 py-2.5">
-        <div className="flex items-center gap-2">
-          <StatusChip status={shown} />
-          <h1 className="min-w-0 flex-1 truncate text-sm font-medium">{pr.title}</h1>
-          <UrlLink href={pr.url} className="shrink-0 font-mono text-xs text-muted-foreground hover:underline">
-            {pr.owner}/{pr.repo}#{pr.number}
-          </UrlLink>
-          <Button variant="ghost" size="sm" className="h-7 shrink-0" aria-expanded={showHistory} onClick={() => setShowHistory(!showHistory)}>
-            <Icon name={showHistory ? "ChevronDown" : "ChevronRight"} className="size-4" />
-            History
-          </Button>
-        </div>
-        {detail ? <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{detail}</p> : null}
-        {error === null ? null : <p role="alert" className="mt-1 text-xs text-destructive">{error}</p>}
-        {showHistory ? (
-          <div className="-ml-7 mt-1 max-h-72 overflow-y-auto">
-            <PrHistory id={pr.id} />
+    <div className="flex h-full min-h-0 flex-1">
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex shrink-0 items-center gap-3 border-b border-border px-4 py-2.5">
+          <div className="min-w-0 flex-1">
+            <h1 className="truncate text-sm font-semibold">{pr.title}</h1>
+            <UrlLink href={pr.url} className="font-mono text-xs text-muted-foreground hover:underline">
+              {pr.owner}/{pr.repo}#{pr.number} ↗
+            </UrlLink>
           </div>
-        ) : null}
-      </header>
-      {pr.shepherdThreadId !== null ? (
-        <ThreadChat key={pr.shepherdThreadId} threadId={pr.shepherdThreadId} variant="full" layout="contained" className="min-h-0 flex-1" />
-      ) : (
-        <div className="flex min-h-0 flex-1 flex-col items-center gap-3 overflow-y-auto p-6 text-center text-sm text-muted-foreground">
-          <p className="mt-8">No shepherd conversation for this PR yet.</p>
-          <Button variant="outline" disabled={starting} onClick={() => void start()}>
-            <Icon name="MessageSquare" className="size-4" />
-            Start conversation
-          </Button>
-          {showHistory ? null : (
-            <div className="w-full max-w-2xl text-left">
-              <PrHistory id={pr.id} />
-            </div>
+          {!open ? (
+            <StatusChip status={pr.status} />
+          ) : pr.paused ? (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-2.5 py-1 text-xs font-semibold text-muted-foreground">
+              <Icon name="shepherd/dog" className="size-3.5 opacity-60" /> Off
+            </span>
+          ) : (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+              <Icon name="shepherd/dog" className="size-3.5" /> Shepherding
+            </span>
           )}
-        </div>
-      )}
+        </header>
+        {error === null ? null : <p role="alert" className="px-4 pt-2 text-xs text-destructive">{error}</p>}
+        {pr.paused && open ? (
+          <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto p-6">
+            <div className="max-w-md text-center">
+              <Icon name="shepherd/dog" className="mx-auto size-9 text-primary" />
+              <h2 className="mt-2 text-base font-semibold">Shepherd this PR?</h2>
+              <p className="mt-1 text-sm text-muted-foreground">
+                {pr.addedBy === "tool" || pr.addedBy === "harvest" ? "An agent opened it and listed it here. " : ""}Shepherding is off. Turn it on and the
+                shepherd will:
+              </p>
+              <ul className="mx-auto mt-2 max-w-sm list-disc space-y-0.5 pl-5 text-left text-sm text-muted-foreground">
+                <li>look at every change: comments, reviews, CI, edits</li>
+                <li>fix easy problems itself and push them to the PR</li>
+                <li>ask you here when something needs you</li>
+              </ul>
+              <div className="mt-4 flex items-center justify-center gap-2 text-xs text-muted-foreground">
+                Runs in
+                <select
+                  aria-label="Project this PR is shepherded in"
+                  value={pr.projectId ?? ""}
+                  onChange={(event) =>
+                    void run(() => rpc.call("prs_set_project", { id: pr.id, projectId: event.target.value === "" ? null : event.target.value }))
+                  }
+                  className="rounded border border-border bg-transparent px-2 py-1 text-xs text-foreground"
+                >
+                  <option value="">{`Auto${matched}`}</option>
+                  {projects.map((project) => (
+                    <option key={project.id} value={project.id}>
+                      {project.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="mt-4 flex justify-center gap-2">
+                <Button disabled={busy} onClick={() => void run(() => rpc.call("prs_pause", { id: pr.id, paused: false }))}>
+                  <Icon name="shepherd/dog" className="size-4" />
+                  Turn on shepherding
+                </Button>
+                <Button variant="outline" disabled={busy} onClick={() => void run(() => rpc.call("prs_remove", { id: pr.id }))}>
+                  Remove from list
+                </Button>
+              </div>
+            </div>
+          </div>
+        ) : pr.shepherdThreadId !== null ? (
+          <ThreadChat key={pr.shepherdThreadId} threadId={pr.shepherdThreadId} variant="full" layout="contained" className="min-h-0 flex-1" />
+        ) : (
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm text-muted-foreground">
+            <p>{open ? "The shepherd hasn't needed to start a conversation for this PR yet." : "This PR is done."}</p>
+            {open ? (
+              <Button variant="outline" disabled={busy} onClick={() => void run(() => rpc.call("prs_open_chat", { id: pr.id }))}>
+                <Icon name="MessageSquare" className="size-4" />
+                Talk to the shepherd
+              </Button>
+            ) : null}
+          </div>
+        )}
+      </div>
+      <PrDetails pr={pr} projects={projects} report={report} />
     </div>
   );
 }
@@ -751,7 +1059,7 @@ function ShepherdPage({ subPath }: PluginNavPanelProps) {
       </div>
     );
   }
-  return <PrConversation key={id} id={id} />;
+  return <PrScreen key={id} id={id} />;
 }
 
 function useNeedsYouBadge() {

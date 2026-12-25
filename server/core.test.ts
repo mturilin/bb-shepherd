@@ -58,6 +58,8 @@ function tracked(over: Partial<TrackedPr> = {}): TrackedPr {
     resolvedProjectId: null,
     blocked: null,
     originThreadId: null,
+    originProjectId: null,
+    seenAt: "2026-12-22T00:00:00Z",
     shepherdThreadId: null,
     paused: false,
     snapshot: null,
@@ -175,4 +177,18 @@ test("a reply that ends with a question is a question for the user", () => {
   assert.equal(questionIn("**Will you run the test yourself?**\n"), "Will you run the test yourself?");
   assert.equal(questionIn("Is this a question? No.\nDone."), null);
   assert.equal(questionIn(null), null);
+});
+
+test("an agent-listed PR is New until seen; the opening thread's project is never used", () => {
+  assert.equal(statusOf(tracked({ snapshot: snap(), paused: true, seenAt: null })), "new");
+  assert.equal(statusOf(tracked({ snapshot: snap(), paused: true })), "paused");
+  const projects = [
+    { id: "notes", name: "hibernate-mba", gitRemoteUrl: null },
+    { id: "vox", name: "voxtype", gitRemoteUrl: "https://github.com/o/r.git" },
+  ];
+  assert.equal(resolveProject(tracked({ snapshot: snap(), originProjectId: "notes" }), projects, new Map())?.id, "vox");
+  assert.equal(
+    resolveProject(tracked({ owner: "x", repo: "y", snapshot: snap({ headRepo: "x/y" }), originProjectId: "notes" }), projects, new Map()),
+    null,
+  );
 });

@@ -59,8 +59,12 @@ export interface TrackedPr extends PrRef {
   title: string;
   addedAt: string;
   addedBy: "tool" | "harvest" | "import" | "ui" | "cli";
-  /** Project chosen by the user, or the project of the thread that opened the PR. */
+  /** Project the user picked for this PR. */
   projectId: string | null;
+  /** Project of the thread that opened the PR (context only; never used to pick the checkout). */
+  originProjectId: string | null;
+  /** When the user first opened or switched this PR; until then an agent-listed PR is "New". */
+  seenAt: string | null;
   /** Project the last check resolved (explicit, mapped or matched by remote). */
   resolvedProjectId: string | null;
   /** Why the shepherd could not start, retried every check; null when it can. */
@@ -151,6 +155,12 @@ export function normalize(pr: TrackedPr): TrackedPr {
     assessedAt: pr.assessedAt ?? null,
     rebaseline: typeof pr.rebaseline === "string" ? pr.rebaseline : null,
     triageError: pr.triageError ?? null,
+    // Before originProjectId existed, the opening thread's project was stored
+    // as projectId for agent-listed PRs; it was never the user's pick.
+    ...(pr.originProjectId === undefined && (pr.addedBy === "tool" || pr.addedBy === "harvest")
+      ? { originProjectId: pr.projectId ?? null, projectId: null }
+      : { originProjectId: pr.originProjectId ?? null }),
+    seenAt: pr.seenAt === undefined ? (pr.addedBy === "tool" || pr.addedBy === "harvest" ? null : pr.addedAt) : pr.seenAt,
   };
 }
 
@@ -176,10 +186,9 @@ export interface ProjectChoice {
 }
 
 /**
- * The project a PR's shepherd works in: the one the user picked (or the
- * thread that opened the PR was in), then the repo map, then a project whose
- * remote is the PR's repo, then one whose remote is the fork the PR comes
- * from.
+ * The project a PR's shepherd works in: the one the user picked, then the
+ * repo map, then a project whose remote is the PR's repo, then one whose
+ * remote is the fork the PR comes from. Nothing else.
  */
 export function resolveProject(
   pr: TrackedPr,
@@ -204,6 +213,9 @@ export function resolveProject(
     const project = projects.find((candidate) => repoOfRemote(candidate.gitRemoteUrl) === repo);
     if (project !== undefined) return project;
   }
+  // The opening thread's project is not a fallback: an agent may open a PR
+  // for another repo than its own thread's, and guessing would put the
+  // shepherd in the wrong checkout. With no match the user picks.
   return null;
 }
 
@@ -215,6 +227,7 @@ export type Status =
   | "merged"
   | "closed"
   | "paused"
+  | "new"
   | "needs-you"
   | "working"
   | "ci-failing"
@@ -292,7 +305,7 @@ export function statusOf(pr: TrackedPr): Status {
   if (s.state === "MERGED") return "merged";
   if (s.state === "CLOSED") return "closed";
   if (pr.error !== null) return "error";
-  if (pr.paused) return "paused";
+  if (pr.paused) return pr.seenAt === null ? "new" : "paused";
   if (pr.workingSince !== null) return "working";
   if (pr.blocked !== null) return pr.blocked.kind === "machine" ? "offline" : "blocked";
   // A shepherd turn that just ended is the latest assessment, even before

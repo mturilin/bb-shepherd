@@ -77,8 +77,10 @@ export interface PrView extends TrackedPr {
 
 /** A start that could not happen, with the reason the panel shows. */
 class BlockedError extends Error {
-  constructor(readonly blocked: Blocked) {
+  readonly blocked: Blocked;
+  constructor(blocked: Blocked) {
     super(blocked.message);
+    this.blocked = blocked;
   }
 }
 
@@ -176,6 +178,8 @@ export function createShepherd(
       resolvedProjectId: null,
       blocked: null,
       originThreadId: null,
+      originProjectId: null,
+      seenAt: addedBy === "tool" || addedBy === "harvest" ? null : new Date().toISOString(),
       shepherdThreadId: null,
       // Shepherding starts off: the user turns it on per PR in the panel.
       paused: true,
@@ -258,12 +262,12 @@ export function createShepherd(
       const existing = prs.find((pr) => pr.id === prId(ref));
       if (existing !== undefined) {
         existing.originThreadId ??= origin.threadId;
-        existing.projectId ??= origin.projectId;
+        existing.originProjectId ??= origin.projectId;
         return { pr: existing, added: false };
       }
       const pr = blank(ref, addedBy);
       pr.originThreadId = origin.threadId;
-      pr.projectId = origin.projectId;
+      pr.originProjectId = origin.projectId;
       prs.push(pr);
       return { pr, added: true };
     });
@@ -295,6 +299,7 @@ export function createShepherd(
     const before = (await read()).find((candidate) => candidate.id === id)?.paused;
     const pr = await update(id, (found) => {
       found.paused = paused;
+      found.seenAt ??= new Date().toISOString();
     });
     if (pr !== null && before !== paused) {
       void history.log(id, { kind: paused ? "off" : "on", text: paused ? "Shepherding turned off." : "Shepherding turned on." });
@@ -302,6 +307,15 @@ export function createShepherd(
     // Turning shepherding on acts on the PR now, not at the next poll.
     if (pr !== null && !paused) void refresh([id]).catch((cause) => bb.log.warn(`check after turning on failed: ${message(cause)}`));
     return pr;
+  }
+
+  /** The user opened the PR: it is no longer "New". */
+  async function markSeen(id: string): Promise<void> {
+    const pr = (await read()).find((candidate) => candidate.id === id);
+    if (pr === undefined || pr.seenAt !== null) return;
+    await update(id, (found) => {
+      found.seenAt ??= new Date().toISOString();
+    });
   }
 
   /** Picks the PR's project by hand; null goes back to automatic matching. */
@@ -337,25 +351,40 @@ export function createShepherd(
    * when it cannot (no project, machine offline).
    */
   async function ensureThread(pr: TrackedPr, prompt: string): Promise<string> {
+    const s = await settings();
+    const wantedProvider = s.providerId.trim();
+    const wantedModel = s.model.trim();
+    let retiredThreadId: string | null = null;
     if (pr.shepherdThreadId !== null) {
       const thread = await bb.sdk.threads.get({ threadId: pr.shepherdThreadId }).catch(() => null);
       if (thread !== null && thread.archivedAt === null) {
-        if (thread.environmentId !== null) {
-          const environment = await bb.sdk.environments.get({ environmentId: thread.environmentId }).catch(() => null);
-          if (environment !== null) {
-            const host = await hostOnline(environment.hostId);
-            if (!host.online) throw new BlockedError(offline(host.name, environment.hostId));
+        if (wantedProvider !== "" && thread.providerId !== wantedProvider) {
+          // WHY: BB cannot switch a thread's provider in place; spawn a fresh
+          // thread on the configured provider and archive the old one only
+          // after the new thread succeeds.
+          retiredThreadId = thread.id;
+        } else {
+          if (thread.environmentId !== null) {
+            const environment = await bb.sdk.environments.get({ environmentId: thread.environmentId }).catch(() => null);
+            if (environment !== null) {
+              const host = await hostOnline(environment.hostId);
+              if (!host.online) throw new BlockedError(offline(host.name, environment.hostId));
+            }
           }
+          if (wantedModel !== "") {
+            await bb.sdk.threads.update({ threadId: thread.id, model: wantedModel }).catch((cause) =>
+              bb.log.warn(`could not update model on ${thread.id}: ${message(cause)}`),
+            );
+          }
+          await bb.sdk.threads.send({
+            threadId: thread.id,
+            mode: "auto",
+            input: [{ type: "text", text: prompt, mentions: [] }],
+          });
+          return thread.id;
         }
-        await bb.sdk.threads.send({
-          threadId: thread.id,
-          mode: "auto",
-          input: [{ type: "text", text: prompt, mentions: [] }],
-        });
-        return thread.id;
       }
     }
-    const s = await settings();
     const project = resolveProject(pr, await projectChoices(), parseRepoMap(s.repoProjects));
     if (project === null) throw new BlockedError(noProject(pr));
     const full = await bb.sdk.projects.get({ projectId: project.id });
@@ -377,14 +406,19 @@ export function createShepherd(
       // A new shepherd thread is working, not asking: listed only if the
       // user wants every shepherd thread in the main list.
       visibility: s.sidebarThreads === "always" ? "visible" : "hidden",
-      ...(s.providerId.trim() === "" ? {} : { providerId: s.providerId.trim() }),
-      ...(s.model.trim() === "" ? {} : { model: s.model.trim() }),
+      ...(wantedProvider === "" ? {} : { providerId: wantedProvider }),
+      ...(wantedModel === "" ? {} : { model: wantedModel }),
       pluginMetadata: { shepherdPr: pr.id },
     });
     await update(pr.id, (stored) => {
       stored.shepherdThreadId = thread.id;
       stored.resolvedProjectId = project.id;
     });
+    if (retiredThreadId !== null) {
+      await bb.sdk.threads.archive({ threadId: retiredThreadId }).catch((cause) =>
+        bb.log.warn(`could not archive superseded thread ${retiredThreadId}: ${message(cause)}`),
+      );
+    }
     return thread.id;
   }
 
@@ -737,7 +771,9 @@ export function createShepherd(
 
   /** The PR's history for the panel, refreshing a stale GitHub cache first. */
   async function historyRows(id: string): Promise<HistoryRow[]> {
-    await refreshTimelines([id]).catch((cause) => bb.log.warn(`timeline refresh failed: ${message(cause)}`));
+    // Items cached before node ids were stored cannot be expanded: refetch once.
+    const stale = (await history.read(id)).github.items.some((item) => (item.kind === "comment" || item.kind === "review") && !item.nodeId);
+    await refreshTimelines([id], stale).catch((cause) => bb.log.warn(`timeline refresh failed: ${message(cause)}`));
     const viewer = await github.viewer().catch(() => null);
     return mergeHistory(await history.read(id), viewer);
   }
@@ -813,7 +849,19 @@ export function createShepherd(
     if (pr === undefined) throw new Error(`Shepherd does not track ${id}.`);
     if (pr.shepherdThreadId !== null) {
       const thread = await bb.sdk.threads.get({ threadId: pr.shepherdThreadId }).catch(() => null);
-      if (thread !== null && thread.archivedAt === null) return thread.id;
+      if (thread !== null && thread.archivedAt === null) {
+        const s = await settings();
+        const wantedProvider = s.providerId.trim();
+        const wantedModel = s.model.trim();
+        if (wantedProvider === "" || thread.providerId === wantedProvider) {
+          if (wantedModel !== "") {
+            await bb.sdk.threads.update({ threadId: thread.id, model: wantedModel }).catch((cause) =>
+              bb.log.warn(`could not update model on ${thread.id}: ${message(cause)}`),
+            );
+          }
+          return thread.id;
+        }
+      }
     }
     return ensureThread(pr, chatPrompt(pr));
   }
@@ -838,6 +886,7 @@ export function createShepherd(
     historyRows,
     retryOffline,
     recheck,
+    markSeen,
     syncVisibility,
     turnEnded,
     harvest,

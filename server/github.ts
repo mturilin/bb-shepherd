@@ -47,8 +47,8 @@ fragment T on PullRequest {
     nodes {
       __typename
       ... on PullRequestCommit { commit { oid url messageHeadline committedDate author { name user { login } } } }
-      ... on IssueComment { createdAt url body author { login } }
-      ... on PullRequestReview { createdAt submittedAt url state body author { login } comments { totalCount } }
+      ... on IssueComment { id createdAt url body author { login } }
+      ... on PullRequestReview { id createdAt submittedAt url state body author { login } comments { totalCount } }
       ... on LabeledEvent { createdAt actor { login } label { name } }
       ... on HeadRefForcePushedEvent { createdAt actor { login } }
       ... on MergedEvent { createdAt actor { login } }
@@ -59,11 +59,19 @@ fragment T on PullRequest {
   }
 }`;
 
+export interface ItemDetail {
+  body: string;
+  comments: Array<{ path: string; line: number | null; body: string }>;
+  files: Array<{ name: string; additions: number; deletions: number }>;
+}
+
 export interface GitHub {
   viewer(): Promise<string>;
   fetch(refs: PrRef[]): Promise<Map<string, PrSnapshot | Error>>;
   /** Raw timelineItems nodes per PR id (parsed in history.ts). */
   timelines(refs: PrRef[]): Promise<Map<string, any[] | Error>>;
+  /** Full text of one history item, fetched when the user expands it. */
+  detail(ref: PrRef, item: { kind: string; nodeId?: string; sha?: string }): Promise<ItemDetail>;
   myOpenPrs(): Promise<Array<PrRef & { title: string; url: string }>>;
 }
 
@@ -186,6 +194,41 @@ export function createGitHub(gh: () => string): GitHub {
     return results;
   }
 
+  async function detail(ref: PrRef, item: { kind: string; nodeId?: string; sha?: string }): Promise<ItemDetail> {
+    const empty: ItemDetail = { body: "", comments: [], files: [] };
+    if (item.kind === "commit" && item.sha) {
+      const { stdout } = await run(gh(), ["api", `repos/${ref.owner}/${ref.repo}/commits/${item.sha}`], {
+        timeout: 60_000,
+        maxBuffer: 32 * 1024 * 1024,
+      });
+      const commit = JSON.parse(stdout);
+      return {
+        ...empty,
+        body: String(commit.commit?.message ?? ""),
+        files: (commit.files ?? []).slice(0, 40).map((file: any) => ({
+          name: String(file.filename),
+          additions: Number(file.additions ?? 0),
+          deletions: Number(file.deletions ?? 0),
+        })),
+      };
+    }
+    if (!item.nodeId) return empty;
+    const out = await graphql(`query { node(id: ${JSON.stringify(item.nodeId)}) {
+      ... on IssueComment { body }
+      ... on PullRequestReview { body comments(first: 30) { nodes { path line originalLine body } } }
+    } }`);
+    const node = out.data?.node ?? {};
+    return {
+      ...empty,
+      body: String(node.body ?? ""),
+      comments: (node.comments?.nodes ?? []).map((c: any) => ({
+        path: String(c.path ?? ""),
+        line: c.line ?? c.originalLine ?? null,
+        body: String(c.body ?? ""),
+      })),
+    };
+  }
+
   async function myOpenPrs() {
     const { stdout } = await run(
       gh(),
@@ -199,5 +242,5 @@ export function createGitHub(gh: () => string): GitHub {
     });
   }
 
-  return { viewer, fetch, timelines, myOpenPrs };
+  return { viewer, fetch, timelines, detail, myOpenPrs };
 }

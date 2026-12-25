@@ -55,6 +55,8 @@ export interface GitHubItem {
   text: string;
   url?: string;
   sha?: string;
+  /** GitHub node id, to fetch the full text when the user expands the item. */
+  nodeId?: string;
 }
 
 export interface History {
@@ -72,6 +74,9 @@ export interface HistoryRow {
   url: string | null;
   threadId: string | null;
   byShepherd: boolean;
+  /** For expanding: the GitHub node id or commit SHA behind the row. */
+  nodeId: string | null;
+  sha: string | null;
 }
 
 const empty = (): History => ({ events: [], github: { updatedAt: null, fetchedAt: null, items: [] } });
@@ -107,7 +112,7 @@ export function parseTimeline(nodes: any[], prUrl: string): GitHubItem[] {
         break;
       }
       case "IssueComment":
-        items.push({ at: node.createdAt, kind: "comment", actor: node.author?.login ?? "", text: trim(String(node.body ?? "")), url: node.url });
+        items.push({ at: node.createdAt, kind: "comment", actor: node.author?.login ?? "", text: trim(String(node.body ?? "")), url: node.url, nodeId: node.id });
         break;
       case "PullRequestReview": {
         const inline = (node.comments?.totalCount ?? 0) as number;
@@ -119,6 +124,7 @@ export function parseTimeline(nodes: any[], prUrl: string): GitHubItem[] {
           actor: node.author?.login ?? "",
           text: trim(`${verdict}${inline > 0 ? ` (${inline} inline comment${inline === 1 ? "" : "s"})` : ""}${body ? `: ${body}` : ""}`),
           url: node.url,
+          nodeId: node.id,
         });
         break;
       }
@@ -178,6 +184,8 @@ export function mergeHistory(history: History, viewer: string | null): HistoryRo
       url: null,
       threadId: event.threadId ?? null,
       byShepherd: true,
+      nodeId: null,
+      sha: event.shas?.[0] ?? null,
     })),
     ...history.github.items.map((item) => ({
       at: item.at,
@@ -188,6 +196,8 @@ export function mergeHistory(history: History, viewer: string | null): HistoryRo
       url: item.url ?? null,
       threadId: null,
       byShepherd: pushedByShepherd(item),
+      nodeId: item.nodeId ?? null,
+      sha: item.sha ?? null,
     })),
   ];
   return rows.sort((a, b) => b.at.localeCompare(a.at));
